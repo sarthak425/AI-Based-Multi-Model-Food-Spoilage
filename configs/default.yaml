@@ -1,0 +1,93 @@
+# Default Configuration: AI-Based Multi-Model Food Spoilage Detection
+# All values trace directly to the Phase 1 Technical Blueprint.
+
+project:
+  name: "food_spoilage_ensemble"
+  seed: 42
+  deterministic: true
+  device: "auto" # "auto" | "cuda" | "cpu"
+  output_dir: "outputs"
+
+data:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  manifest_path: "data/manifests/master_manifest.csv"
+  splits_path: "data/manifests/splits.csv"
+  image_size: 224
+  resize_strategy: "direct_bilinear" # "direct_bilinear" | "resize_256_center_crop"
+  imagenet_mean: [0.485, 0.456, 0.406]
+  imagenet_std: [0.229, 0.224, 0.225]
+  num_classes: 4
+  class_names:
+    0: "Fresh (80-100%)"
+    1: "Consume Soon (50-79%)"
+    2: "Early Spoilage (20-49%)"
+    3: "Spoiled (<20%)"
+  split_ratios:
+    train: 0.70
+    val: 0.15
+    test: 0.15
+  phash_hamming_threshold: 6
+  num_workers: 0 # Safe cross-platform default; increase (e.g. 4) on Linux/high-RAM hosts
+  pin_memory: true
+  augmentation:
+    random_resized_crop_scale: [0.8, 1.0]
+    horizontal_flip_prob: 0.5
+    vertical_flip_prob: 0.2
+    rotation_degrees: 15.0
+    brightness_jitter: 0.1
+    contrast_jitter: 0.1
+    saturation_jitter: 0.0 # Disabled by default to preserve visual spoilage pigmentation
+    hue_jitter: 0.0        # Disabled strictly to avoid corrupting ripeness/browning hues
+
+models:
+  backbones:
+    - "efficientnet_b0"
+    - "mobilenet_v2"
+    - "densenet121"
+  pretrained: true
+  dropout: 0.35
+  num_classes: 4
+  freeze_backbone_epochs: 0 # Full fine-tuning from epoch 0
+
+training:
+  optimizer: "adamw"
+  lr: 1.0e-4
+  weight_decay: 1.0e-2
+  exclude_norm_and_bias_from_decay: false
+  scheduler: "cosine_annealing"
+  t_max: 50       # Paper-specified T_max=50 (note: rebounds for epochs 51-60 if epochs=60)
+  eta_min: 1.0e-6
+  batch_size: 32
+  micro_batch_size: 32 # Set smaller (e.g., 8 or 16) on 4GB VRAM GPUs; uses grad accumulation
+  epochs: 60
+  loss: "cross_entropy"
+  use_amp: false
+  grad_clip_norm: null
+  checkpoint_metric: "val_macro_f1" # "val_macro_f1" | "val_loss"
+
+ensemble:
+  eps: 1.0e-6
+  log_base: 2
+
+explainability:
+  method: "gradcam_plus_plus"
+  target_mode: "ensemble_predicted" # "ensemble_predicted" | "individual_predicted"
+  compute_ensemble_heatmap: true
+  eps: 1.0e-7
+  colormap: "jet"
+  overlay_alpha: 0.45
+
+shelf_life:
+  rsl_base_hours: [168.0, 72.0, 24.0, 0.0]
+  q10: 2.1
+  t_ref_celsius: 4.0
+  default_t_amb_celsius: 4.0
+  biological_warning_min_c: 0.0
+  biological_warning_max_c: 50.0
+
+evaluation:
+  ece_bins: 15
+  latency_warmup_runs: 10
+  latency_timed_runs: 50
+

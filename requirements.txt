@@ -1,0 +1,22 @@
+# Core Deep Learning & Vision (Install CUDA wheel on NVIDIA GPUs if CPU wheel is active:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124)
+torch>=2.1.0
+torchvision>=0.16.0
+numpy>=1.26.0
+pandas>=2.2.0
+scikit-learn>=1.4.0
+opencv-python>=4.9.0
+Pillow>=10.0.0
+matplotlib>=3.8.0
+PyYAML>=6.0
+tqdm>=4.66.0
+
+# Testing
+pytest>=8.0.0
+
+# Optional API Backend (for React Web UI)
+fastapi>=0.110.0
+uvicorn>=0.29.0
+python-multipart>=0.0.9
+httpx>=0.27.0
+
