@@ -81,6 +81,7 @@ class TrainingConfig:
     epochs: int = 50
     early_stopping_patience: int | None = 12
     loss: str = "cross_entropy"
+    class_weighting: str = "none"
     use_amp: bool = True
     grad_clip_norm: float | None = None
     checkpoint_metric: str = "val_macro_f1"
@@ -212,6 +213,11 @@ def validate_config(cfg: AppConfig) -> None:
     if cfg.training.checkpoint_metric not in ("val_macro_f1", "val_loss"):
         raise ConfigurationError(
             f"Invalid training.checkpoint_metric: {cfg.training.checkpoint_metric}"
+        )
+    if cfg.training.class_weighting not in ("none", "inverse_frequency"):
+        raise ConfigurationError(
+            f"Invalid training.class_weighting: {cfg.training.class_weighting}. "
+            "Allowed: 'none' or 'inverse_frequency'."
         )
 
     if cfg.ensemble.eps <= 0.0 or cfg.ensemble.entropy_clip_min <= 0.0:

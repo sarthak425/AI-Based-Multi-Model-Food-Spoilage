@@ -64,6 +64,7 @@ training:
   epochs: 50
   early_stopping_patience: 12
   loss: "cross_entropy"
+  class_weighting: "none" # "none" | "inverse_frequency" (compared explicitly in Phase 3)
   use_amp: true
   grad_clip_norm: null
   checkpoint_metric: "val_macro_f1" # "val_macro_f1" | "val_loss"

@@ -30,15 +30,37 @@ from food_spoilage.exceptions import InvalidInputError
 from food_spoilage.models.backbones import SpoilageBackbone
 
 
+HEATMAP_LEGEND_INFO: dict[str, Any] = {
+    "min_value": 0.0,
+    "max_value": 1.0,
+    "min_label": "0.0 (Low attribution)",
+    "max_label": "1.0 (Peak region contribution)",
+    "colormap": "jet",
+    "explanation_disclaimer": (
+        "Grad-CAM++ upsamples coarse 7x7 spatial gradients to visualize regions influencing CNN "
+        "predictions. Highlighted regions are model explanations — NOT verified biological "
+        "spoilage boundaries or pathogen detection."
+    ),
+}
+
+
 @dataclass
 class EnsembleGradCAMResult:
     """Grad-CAM++ outputs for all individual backbones and the weighted ensemble."""
 
-    target_classes_by_model: dict[str, torch.Tensor]  # (B,)
-    heatmaps_by_model: dict[str, torch.Tensor]        # (B, H, W) in [0, 1]
-    ensemble_heatmap: torch.Tensor                  # (B, H, W) in [0, 1]
-    overlays_by_model: dict[str, list[np.ndarray]]    # list of uint8 (H, W, 3) RGB
-    ensemble_overlays: list[np.ndarray]               # list of uint8 (H, W, 3) RGB
+    target_classes_by_model: dict[str, torch.Tensor]        # (B,)
+    heatmaps_by_model: dict[str, torch.Tensor]              # (B, H, W) in [0, 1]
+    ensemble_heatmap: torch.Tensor                        # (B, H, W) in [0, 1]
+    overlays_by_model: dict[str, list[np.ndarray]]          # list of uint8 (H, W, 3) RGB
+    ensemble_overlays: list[np.ndarray]                     # list of uint8 (H, W, 3) RGB
+    raw_heatmaps_rgb_by_model: dict[str, list[np.ndarray]] = None  # type: ignore[assignment]
+    ensemble_raw_heatmaps_rgb: list[np.ndarray] = None             # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.raw_heatmaps_rgb_by_model is None:
+            self.raw_heatmaps_rgb_by_model = {}
+        if self.ensemble_raw_heatmaps_rgb is None:
+            self.ensemble_raw_heatmaps_rgb = []
 
 
 def normalize_heatmap_batch(heatmaps: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -58,6 +80,30 @@ def normalize_heatmap_batch(heatmaps: torch.Tensor, eps: float = 1e-8) -> torch.
     return normalized.clamp(0.0, 1.0)
 
 
+def render_heatmap_rgb(
+    heatmap: np.ndarray | torch.Tensor,
+    output_size: tuple[int, int] | None = None,
+    colormap: str = "jet",
+) -> np.ndarray:
+    """Colorize a normalized `[0, 1]` 2D heatmap into a pure `uint8` RGB image `(H, W, 3)`."""
+    if isinstance(heatmap, torch.Tensor):
+        hm = heatmap.detach().cpu().float().numpy()
+    else:
+        hm = np.asarray(heatmap, dtype=np.float32)
+
+    if hm.ndim != 2:
+        raise InvalidInputError(f"Expected 2D heatmap (H, W), got {hm.shape}.")
+
+    if output_size is not None and hm.shape != output_size:
+        out_h, out_w = output_size
+        hm = cv2.resize(hm, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+    hm = np.clip(hm, 0.0, 1.0)
+    cmap = matplotlib.colormaps[colormap] if hasattr(matplotlib, "colormaps") else matplotlib.cm.get_cmap(colormap)
+    colored_rgb = (cmap(hm)[..., :3] * 255.0).astype(np.float32)
+    return np.clip(np.round(colored_rgb), 0, 255).astype(np.uint8)
+
+
 def overlay_heatmap(
     rgb_image: np.ndarray,
     heatmap: np.ndarray | torch.Tensor,
@@ -70,21 +116,8 @@ def overlay_heatmap(
     if not (0.0 <= alpha <= 1.0):
         raise InvalidInputError(f"overlay alpha must be in [0, 1], got {alpha}.")
 
-    if isinstance(heatmap, torch.Tensor):
-        hm = heatmap.detach().cpu().float().numpy()
-    else:
-        hm = np.asarray(heatmap, dtype=np.float32)
-
-    if hm.ndim != 2:
-        raise InvalidInputError(f"Expected 2D heatmap (H, W), got {hm.shape}.")
-
     h, w = rgb_image.shape[:2]
-    if hm.shape != (h, w):
-        hm = cv2.resize(hm, (w, h), interpolation=cv2.INTER_LINEAR)
-
-    hm = np.clip(hm, 0.0, 1.0)
-    cmap = matplotlib.colormaps[colormap] if hasattr(matplotlib, "colormaps") else matplotlib.cm.get_cmap(colormap)
-    colored_rgb = (cmap(hm)[..., :3] * 255.0).astype(np.float32)
+    colored_rgb = render_heatmap_rgb(heatmap, output_size=(h, w), colormap=colormap).astype(np.float32)
     base_rgb = rgb_image.astype(np.float32)
     blended = (1.0 - alpha) * base_rgb + alpha * colored_rgb
     return np.clip(np.round(blended), 0, 255).astype(np.uint8)
@@ -271,7 +304,9 @@ def generate_ensemble_gradcam_pp(
     ensemble_heatmap = normalize_heatmap_batch(weighted_sum)
 
     overlays_by_model: dict[str, list[np.ndarray]] = {name: [] for name in model_names}
+    raw_heatmaps_rgb_by_model: dict[str, list[np.ndarray]] = {name: [] for name in model_names}
     ensemble_overlays: list[np.ndarray] = []
+    ensemble_raw_heatmaps_rgb: list[np.ndarray] = []
 
     if rgb_images is not None:
         if len(rgb_images) != batch_size:
@@ -279,12 +314,19 @@ def generate_ensemble_gradcam_pp(
                 f"Expected {batch_size} rgb_images for overlay generation, got {len(rgb_images)}."
             )
         for b_idx, rgb in enumerate(rgb_images):
+            h, w = rgb.shape[:2]
             for name in model_names:
                 overlays_by_model[name].append(
                     overlay_heatmap(rgb, heatmaps_by_model[name][b_idx], alpha=alpha, colormap=colormap)
                 )
+                raw_heatmaps_rgb_by_model[name].append(
+                    render_heatmap_rgb(heatmaps_by_model[name][b_idx], output_size=(h, w), colormap=colormap)
+                )
             ensemble_overlays.append(
                 overlay_heatmap(rgb, ensemble_heatmap[b_idx], alpha=alpha, colormap=colormap)
+            )
+            ensemble_raw_heatmaps_rgb.append(
+                render_heatmap_rgb(ensemble_heatmap[b_idx], output_size=(h, w), colormap=colormap)
             )
 
     return EnsembleGradCAMResult(
@@ -293,4 +335,6 @@ def generate_ensemble_gradcam_pp(
         ensemble_heatmap=ensemble_heatmap,
         overlays_by_model=overlays_by_model,
         ensemble_overlays=ensemble_overlays,
+        raw_heatmaps_rgb_by_model=raw_heatmaps_rgb_by_model,
+        ensemble_raw_heatmaps_rgb=ensemble_raw_heatmaps_rgb,
     )

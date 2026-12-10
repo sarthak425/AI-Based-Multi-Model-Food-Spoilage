@@ -27,10 +27,55 @@ DEFAULT_Q10: float = 2.1
 DEFAULT_T_REF_C: float = 4.0
 ABSOLUTE_ZERO_C: float = -273.15
 
+RSL_FORMULA_STR: str = "RSL = RSL_base(S_pred) * (1 - p_spoil) * Q10^((T_ref - T_amb) / 10)"
+RSL_HEURISTIC_BADGE: str = "HEURISTIC ESTIMATE - NOT EXPERIMENTALLY VALIDATED"
 RSL_HEURISTIC_DISCLOSURE = (
-    "Heuristic/Experimental Estimate: Uses generic baseline hours (168/72/24/0h at 4°C) and "
-    "Q10=2.1 kinetics; not calibrated against per-commodity microbiological time-to-endpoint trials."
+    "HEURISTIC ESTIMATE - NOT EXPERIMENTALLY VALIDATED: Uses generic baseline hours "
+    "(168/72/24/0h at 4°C) and Q10=2.1 kinetics; estimates are not validated across commodities, "
+    "cannot establish microbiological food safety, and are not guaranteed expiration dates."
 )
+
+
+def build_rsl_assumptions(
+    predicted_stage: int,
+    rsl_base_stage_hours: float,
+    p_spoil: float,
+    t_amb_celsius: float,
+    temperature_factor: float,
+    rsl_hours: float,
+    rsl_base_hours: Sequence[float] = DEFAULT_RSL_BASE_HOURS,
+    q10: float = DEFAULT_Q10,
+    t_ref_celsius: float = DEFAULT_T_REF_C,
+    validation_status: str = "heuristic_unvalidated",
+) -> dict[str, Any]:
+    """Build complete transparent assumptions & disclosure dictionary for API/UI/PDF reports."""
+    return {
+        "formula": RSL_FORMULA_STR,
+        "heuristic_banner": (
+            "Empirically Validated"
+            if validation_status == "empirically_validated"
+            else RSL_HEURISTIC_BADGE
+        ),
+        "predicted_stage": int(predicted_stage),
+        "rsl_base_stage_hours": float(rsl_base_stage_hours),
+        "rsl_base_hours_table": [float(v) for v in rsl_base_hours],
+        "p_spoil": float(p_spoil),
+        "q10": float(q10),
+        "t_ref_celsius": float(t_ref_celsius),
+        "t_amb_celsius": float(t_amb_celsius),
+        "temperature_factor": float(temperature_factor),
+        "rsl_hours": float(rsl_hours),
+        "rsl_days": float(rsl_hours / 24.0),
+        "temperature_input_mode": "manual_software_entry",
+        "validation_status": validation_status,
+        "disclosure": RSL_HEURISTIC_DISCLOSURE,
+        "limitations": [
+            "Stage baselines (168h, 72h, 24h, 0h at 4°C) are modeling assumptions, not commodity-specific lab measurements.",
+            "Q10 = 2.1 is a configurable kinetic parameter and varies across produce species and storage atmospheres.",
+            "Actual shelf life depends on humidity, packaging, cultivar, chilling injury, and microbial load.",
+            "RGB images cannot detect invisible pathogens or guarantee food safety or expiration dates.",
+        ],
+    }
 
 
 @dataclass
@@ -44,8 +89,12 @@ class RSLResult:
     temperature_factor: float
     rsl_hours: float
     warnings: list[str]
+    rsl_days: float = 0.0
     validation_status: str = "heuristic_unvalidated"
     assumptions: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.rsl_days = float(self.rsl_hours / 24.0)
 
 
 def _validate_probabilities(fused_probs: torch.Tensor) -> torch.Tensor:
@@ -205,22 +254,32 @@ def estimate_rsl_single(
         t_ref_celsius=t_ref_celsius,
     )
     stage_idx = int(torch.argmax(p).item()) if predicted_stage is None else int(predicted_stage)
+    rsl_h_val = float(rsl_h[0].item())
+    p_spoil_val = float(p_spoil[0].item())
+    temp_f_val = float(temp_factor[0].item())
+    base_stage_val = float(rsl_base_hours[stage_idx])
     return RSLResult(
         predicted_stage=stage_idx,
-        rsl_base_hours=float(rsl_base_hours[stage_idx]),
-        p_spoil=float(p_spoil[0].item()),
+        rsl_base_hours=base_stage_val,
+        p_spoil=p_spoil_val,
         t_amb_celsius=float(t_amb_celsius),
-        temperature_factor=float(temp_factor[0].item()),
-        rsl_hours=float(rsl_h[0].item()),
+        temperature_factor=temp_f_val,
+        rsl_hours=rsl_h_val,
+        rsl_days=float(rsl_h_val / 24.0),
         warnings=warns[0],
         validation_status=validation_status,
-        assumptions={
-            "q10": float(q10),
-            "t_ref_celsius": float(t_ref_celsius),
-            "rsl_base_hours": [float(v) for v in rsl_base_hours],
-            "temperature_input_mode": "manual_software_entry",
-            "disclosure": RSL_HEURISTIC_DISCLOSURE,
-        },
+        assumptions=build_rsl_assumptions(
+            predicted_stage=stage_idx,
+            rsl_base_stage_hours=base_stage_val,
+            p_spoil=p_spoil_val,
+            t_amb_celsius=float(t_amb_celsius),
+            temperature_factor=temp_f_val,
+            rsl_hours=rsl_h_val,
+            rsl_base_hours=rsl_base_hours,
+            q10=q10,
+            t_ref_celsius=t_ref_celsius,
+            validation_status=validation_status,
+        ),
     )
 
 

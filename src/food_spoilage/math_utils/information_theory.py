@@ -129,3 +129,14 @@ def equal_weight_fusion(probs_stack: torch.Tensor) -> torch.Tensor:
         f"Expected probs_stack shape (M, C) or (B, M, C), got {tuple(probs_stack.shape)}."
     )
 
+
+def compute_normalized_entropy(probs: torch.Tensor) -> torch.Tensor:
+    """Normalize base-2 Shannon entropy by maximum entropy log2(C) into [0, 1]."""
+    entropy = compute_shannon_entropy(probs)
+    num_classes = probs.shape[-1]
+    if num_classes < 2:
+        return torch.zeros_like(entropy)
+    max_entropy = math.log2(float(num_classes))
+    return (entropy / max_entropy).clamp(0.0, 1.0)
+
+

@@ -9,14 +9,18 @@ import math
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import pytest
 from fastapi import HTTPException
 from PIL import Image
 from starlette.datastructures import Headers, UploadFile
 
-from food_spoilage.api.server import RSLSimulateRequest, create_app
+from food_spoilage.api.server import ManualReviewRequest, RSLSimulateRequest, create_app
 from food_spoilage.config import AppConfig
 from food_spoilage.constants import STAGE_NAMES
+from food_spoilage.datasets.ingestion import build_manifest_from_directory
+from food_spoilage.datasets.review_audit import compute_ambiguity_and_review_queue
+from food_spoilage.datasets.splitting import create_grouped_stratified_splits
 from food_spoilage.models.registry import build_backbone, save_checkpoint
 
 
@@ -55,11 +59,18 @@ def test_api_blocks_predict_without_checkpoints_and_hides_paths(tmp_path: Path) 
     assert set(routes.keys()) == {
         "/api/health",
         "/api/predict",
+        "/api/predict/batch",
         "/api/rsl/simulate",
         "/api/evaluation",
+        "/api/dataset-stats",
+        "/api/review-queue",
+        "/api/review-queue/image/{image_id}",
+        "/api/review-queue/review",
+        "/api/review-queue/export",
     }
 
     health = routes["/api/health"]()
+    assert health["version"] == "0.2.0"
     assert health["scope"] == "software_only_rgb_vision"
     assert health["models_loaded"] is False
     assert health["models_trained"] is False
@@ -89,18 +100,29 @@ def test_api_validation_optional_temp_and_untrained_demo(tmp_path: Path) -> None
         file=_png_upload(filename="C:\\Users\\fake\\secret\\apple.png"),
         t_amb=None,
         explain=True,
+        faithfulness=True,
     )
     assert no_temp["filename"] == "apple.png"  # stripped client directory components
     assert no_temp["rsl_hours"] is None
     assert no_temp["t_amb_celsius"] is None
     assert no_temp["rsl_curve"] == []
     assert "review_required" in no_temp
+    assert 0.0 <= no_temp["normalized_uncertainty"] <= 1.0
+    assert "equal_weight_prediction" in no_temp
+    assert "ensemble_comparison" in no_temp
+    assert len(no_temp["model_outputs"]) == 3
     assert no_temp["gradcam_status"] == "ok"
+    assert no_temp["faithfulness_metrics"] is not None
+    assert "heatmap_legend" in no_temp
     assert no_temp["visualizations"]["ensemble_overlay"].startswith("data:image/png;base64,")
+    assert no_temp["visualizations"]["ensemble_raw_heatmap"].startswith("data:image/png;base64,")
 
     # With manual temperature entry
     with_temp = routes["/api/predict"](file=_png_upload(), t_amb=14.0, explain=True)
     assert with_temp["rsl_hours"] is not None
+    assert with_temp["rsl_days"] is not None
+    assert math.isclose(with_temp["rsl_days"], with_temp["rsl_hours"] / 24.0, rel_tol=1e-6)
+    assert with_temp["rsl_assumptions"]["heuristic_banner"] == "HEURISTIC ESTIMATE - NOT EXPERIMENTALLY VALIDATED"
     assert with_temp["rsl_validation_status"] == "heuristic_unvalidated"
     assert len(with_temp["rsl_curve"]) > 0
     input_url = with_temp["visualizations"]["input_rgb"]
@@ -189,3 +211,107 @@ def test_api_loads_checkpoints_and_calibration_and_evaluation(tmp_path: Path) ->
 
     ev = routes["/api/evaluation"]()
     assert ev["available"] is True
+
+
+def test_api_batch_predict_dataset_stats_and_review_queue(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    rng = np.random.default_rng(123)
+    for stage in range(4):
+        d = raw_dir / f"stage_{stage}"
+        d.mkdir(parents=True, exist_ok=True)
+        for i in range(4):
+            arr = rng.integers(0, 255, size=(64, 64, 3), dtype=np.uint8)
+            Image.fromarray(arr).save(d / f"s{stage}_{i}.png")
+
+    manifest_df = build_manifest_from_directory(raw_dir, hamming_threshold=0)
+    splits_path = tmp_path / "manifests" / "splits.csv"
+    summary_path = tmp_path / "manifests" / "split_summary.json"
+    meta_path = tmp_path / "manifests" / "dataset_metadata.json"
+    splits_df = create_grouped_stratified_splits(
+        manifest_df, seed=42, output_csv=splits_path, summary_json=summary_path
+    )
+    meta_path.write_text(
+        json.dumps(
+            {
+                "total_valid_before_dedup": len(splits_df),
+                "exact_duplicates_removed": 0,
+                "final_image_count": len(splits_df),
+                "unique_specimen_clusters": int(splits_df["group_id"].nunique()),
+                "four_stage_distribution": {"Fresh (80-100%)": 4},
+                "raw_class_distribution": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig()
+    cfg.project.device = "cpu"
+    cfg.project.output_dir = str(tmp_path / "outputs")
+    cfg.data.splits_path = str(splits_path)
+    cfg.data.split_summary_path = str(summary_path)
+    cfg.data.dataset_metadata_path = str(meta_path)
+
+    app = create_app(cfg=cfg, allow_untrained_demo=True)
+    routes = _route_map(app)
+
+    # Quality warning check on small dark image
+    pred_dark = routes["/api/predict"](file=_png_upload(size=(64, 64), color=(5, 5, 5)), t_amb=None, explain=False)
+    warning_codes = {w["code"] for w in pred_dark["image_quality"]["warnings"]}
+    assert "low_resolution" in warning_codes
+    assert "dark_image" in warning_codes
+
+    # Batch prediction with mixed valid + corrupted + unsupported files (must not crash batch)
+    good_up = _png_upload(filename="good.png", size=(224, 224), color=(90, 150, 90))
+    corrupt_up = UploadFile(
+        filename="broken.png",
+        file=io.BytesIO(b"bad_bytes"),
+        headers=Headers({"content-type": "image/png"}),
+    )
+    text_up = UploadFile(
+        filename="notes.txt",
+        file=io.BytesIO(b"hello"),
+        headers=Headers({"content-type": "text/plain"}),
+    )
+    batch_res = routes["/api/predict/batch"](files=[good_up, corrupt_up, text_up], t_amb=20.0, explain=False)
+    assert batch_res["batch_summary"]["total_files"] == 3
+    assert batch_res["batch_summary"]["succeeded"] == 1
+    assert batch_res["batch_summary"]["failed"] == 2
+    assert batch_res["results"][0]["status"] == "ok"
+    assert batch_res["results"][0]["prediction"]["rsl_days"] is not None
+    assert batch_res["results"][1]["status"] == "error"
+    assert batch_res["results"][2]["status"] == "error"
+
+    # Build review queue in isolated tmp_path/manifests and exercise endpoints
+    demo_models = {n: build_backbone(n, pretrained=False, num_classes=4) for n in cfg.models.backbones}
+    compute_ambiguity_and_review_queue(
+        models=demo_models,
+        splits_df=splits_df,
+        cfg=cfg,
+        target_splits=("train", "val", "test"),
+        queue_csv=tmp_path / "manifests" / "manual_review_queue.csv",
+        audit_json=Path(cfg.project.output_dir) / "evaluation" / "ambiguity_audit.json",
+        reviews_json=tmp_path / "manifests" / "manual_reviews.json",
+    )
+
+    stats = routes["/api/dataset-stats"]()
+    assert stats["available"] is True
+    assert stats["review_stats"]["total_queue_candidates"] > 0
+
+    queue_res = routes["/api/review-queue"]()
+    assert queue_res["available"] is True
+    target_item = queue_res["items"][0]
+    new_stage = (target_item["original_stage_label"] + 1) % 4
+
+    rev_res = routes["/api/review-queue/review"](
+        ManualReviewRequest(
+            image_id=target_item["image_id"],
+            reviewed_stage_label=new_stage,
+            reviewer_id="api_tester",
+            review_notes="Updated via API",
+        )
+    )
+    assert rev_res["record"]["review_status"] == "corrected"
+    exported_csv = routes["/api/review-queue/export"](format="csv")
+    assert b"api_tester" in exported_csv.body
+    img_resp = routes["/api/review-queue/image/{image_id}"](target_item["image_id"])
+    assert Path(img_resp.path).is_file()

@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
 import { Navbar, type AppTab } from "./components/Navbar";
 import { AnalyzerPage } from "./pages/AnalyzerPage";
+import { BatchPage } from "./pages/BatchPage";
 import { CreditsPage } from "./pages/CreditsPage";
+import { DatasetDashboardPage } from "./pages/DatasetDashboardPage";
 import { EvaluationPage } from "./pages/EvaluationPage";
+import { HistoryPage } from "./pages/HistoryPage";
 import { fetchEvaluation, fetchHealth } from "./services/api";
 import type { EvaluationResponse, HealthResponse } from "./types/api";
+import { loadPredictionHistory } from "./utils/historyStorage";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>("analyzer");
@@ -12,6 +16,11 @@ export default function App() {
   const [healthError, setHealthError] = useState<string | null>(null);
   const [evalData, setEvalData] = useState<EvaluationResponse | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
+  const [historyCount, setHistoryCount] = useState<number>(() => loadPredictionHistory().length);
+
+  const syncHistoryCount = () => {
+    setHistoryCount(loadPredictionHistory().length);
+  };
 
   const loadStatus = async () => {
     try {
@@ -42,6 +51,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         health={health}
         healthError={healthError}
+        historyCount={historyCount}
       />
 
       <main className="main-content">
@@ -50,18 +60,22 @@ export default function App() {
             health={health}
             healthError={healthError}
             onRetryHealth={() => void loadStatus()}
+            onHistoryUpdated={syncHistoryCount}
           />
         )}
+        {activeTab === "batch" && <BatchPage health={health} />}
+        {activeTab === "history" && <HistoryPage onHistoryChanged={syncHistoryCount} />}
         {activeTab === "evaluation" && (
           <EvaluationPage health={health} evalData={evalData} evalError={evalError} />
         )}
+        {activeTab === "dataset" && <DatasetDashboardPage />}
         {activeTab === "credits" && <CreditsPage />}
       </main>
 
       <footer className="footer">
         <div className="footer-inner">
           <span>
-            AI-Based Multi-Model Food Spoilage Detection · EfficientNetB0 + MobileNetV2 + DenseNet121
+            AI-Based Multi-Model Food Spoilage Detection · v0.2.0 · EfficientNetB0 + MobileNetV2 + DenseNet121
           </span>
           <button
             type="button"

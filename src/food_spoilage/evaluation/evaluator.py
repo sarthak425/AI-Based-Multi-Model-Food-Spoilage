@@ -33,7 +33,10 @@ from food_spoilage.evaluation.robustness import (
     evaluate_per_category_metrics,
     evaluate_perturbation_robustness,
 )
-from food_spoilage.explainability.faithfulness import compute_deletion_insertion_auc
+from food_spoilage.explainability.faithfulness import (
+    compute_deletion_insertion_auc,
+    compute_ensemble_deletion_insertion,
+)
 from food_spoilage.explainability.gradcam_pp import generate_ensemble_gradcam_pp
 from food_spoilage.inference.predictor import save_explanation_panel
 from food_spoilage.math_utils.information_theory import (
@@ -304,6 +307,12 @@ def evaluate_ensemble_on_loader(
     with (out_path / "disagreement_report.json").open("w", encoding="utf-8") as handle:
         json.dump(disagreement, handle, indent=2)
 
+    y_pred_dyn = np.argmax(candidates["dynamic_entropy_ensemble"], axis=1)
+    y_pred_eq = np.argmax(candidates["equal_weight_ensemble"], axis=1)
+    agree_rate = float(np.mean(y_pred_dyn == y_pred_eq))
+    dyn_only_right = int(np.sum((y_pred_dyn == y_true) & (y_pred_eq != y_true)))
+    eq_only_right = int(np.sum((y_pred_eq == y_true) & (y_pred_dyn != y_true)))
+
     diagnostics = {
         "num_samples": int(len(y_true)),
         "class_distribution": {
@@ -314,6 +323,15 @@ def evaluate_ensemble_on_loader(
         "dominant_lowest_entropy_wrong_rate_on_disagreement": disagreement[
             "dominant_lowest_entropy_wrong_rate_on_disagreement"
         ],
+        "equal_vs_dynamic_comparison": {
+            "agreement_rate": agree_rate,
+            "dynamic_only_correct": dyn_only_right,
+            "equal_only_correct": eq_only_right,
+            "dynamic_accuracy": results_by_system["dynamic_entropy_ensemble"]["accuracy"],
+            "equal_accuracy": results_by_system["equal_weight_ensemble"]["accuracy"],
+            "dynamic_macro_f1": results_by_system["dynamic_entropy_ensemble"]["macro_f1"],
+            "equal_macro_f1": results_by_system["equal_weight_ensemble"]["macro_f1"],
+        },
         "mean_entropy_per_model": {
             name: float(entropies_arr[:, idx].mean()) for idx, name in enumerate(model_names)
         },
@@ -370,6 +388,7 @@ def evaluate_ensemble_on_loader(
             y_true=y_true,
             out_dir=out_path / "gradcam_examples",
             device=device,
+            temperatures=fitted_temperatures,
         )
 
     if run_benchmarks:
@@ -414,6 +433,7 @@ def _generate_gradcam_verification_examples(
     out_dir: Path,
     device: torch.device,
     max_per_bucket: int = 3,
+    temperatures: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Save Grad-CAM++ panels for correct and failure predictions plus Deletion/Insertion AUC."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -429,7 +449,7 @@ def _generate_gradcam_verification_examples(
 
     from food_spoilage.inference.predictor import FoodSpoilagePredictor
 
-    predictor = FoodSpoilagePredictor(models=models, cfg=cfg)
+    predictor = FoodSpoilagePredictor(models=models, cfg=cfg, temperatures=temperatures)
 
     for idx in sorted(target_indices):
         img_tensor, true_lbl = ds[idx]
@@ -451,8 +471,8 @@ def _generate_gradcam_verification_examples(
             colormap=cfg.explainability.colormap,
         )
 
-        # Deletion/Insertion AUC per backbone (faithfulness, distinct from segmentation IoU)
-        per_model_faith: dict[str, dict[str, float]] = {}
+        # Deletion/Insertion AUC per backbone & ensemble (faithfulness, distinct from segmentation IoU)
+        per_model_faith: dict[str, Any] = {}
         for name, m in models.items():
             per_model_faith[name] = compute_deletion_insertion_auc(
                 model=m,
@@ -461,6 +481,15 @@ def _generate_gradcam_verification_examples(
                 target_class=pred_stage,
                 steps=10,
             )
+        ens_faith = compute_ensemble_deletion_insertion(
+            models=models,
+            image_tensor=x,
+            heatmap=cam_res.ensemble_heatmap[0],
+            target_class=pred_stage,
+            eps=cfg.ensemble.eps,
+            temperatures=temperatures,
+            steps=8,
+        )
 
         sample_pred = predictor.predict(rgb, t_amb_celsius=None, explain=True)
         bucket = "correct" if idx in correct_idxs else "failures"
@@ -475,11 +504,31 @@ def _generate_gradcam_verification_examples(
                 "true_stage": int(true_lbl),
                 "predicted_stage": pred_stage,
                 "faithfulness_by_model": per_model_faith,
+                "ensemble_faithfulness": ens_faith,
             }
         )
 
+    mean_ens_del = (
+        float(np.mean([r["ensemble_faithfulness"]["deletion_auc"] for r in faithfulness_records]))
+        if faithfulness_records
+        else None
+    )
+    mean_ens_ins = (
+        float(np.mean([r["ensemble_faithfulness"]["insertion_auc"] for r in faithfulness_records]))
+        if faithfulness_records
+        else None
+    )
+
     return {
-        "note": "Deletion/Insertion AUCs measure model faithfulness, not ground-truth lesion segmentation IoU.",
+        "note": (
+            "Deletion/Insertion AUCs evaluate model faithfulness under progressive pixel masking; "
+            "Grad-CAM++ heatmaps are visual explanations, not confirmed biological spoilage boundaries."
+        ),
+        "summary": {
+            "num_evaluated_examples": len(faithfulness_records),
+            "mean_ensemble_deletion_auc": mean_ens_del,
+            "mean_ensemble_insertion_auc": mean_ens_ins,
+        },
         "saved_panels": saved_panels,
         "faithfulness_samples": faithfulness_records,
     }

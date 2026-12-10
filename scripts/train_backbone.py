@@ -26,9 +26,18 @@ def main() -> None:
         help="Train a single backbone or all three sequentially.",
     )
     parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument(
+        "--class-weighting",
+        type=str,
+        default=None,
+        choices=["none", "inverse_frequency"],
+        help="Optional override for training.class_weighting.",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+    if args.class_weighting is not None:
+        cfg.training.class_weighting = args.class_weighting
     logger = get_logger("food_spoilage.train")
     splits_path = args.splits or Path(cfg.data.splits_path)
     if not splits_path.is_file():

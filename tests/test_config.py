@@ -23,6 +23,7 @@ def test_default_yaml_loads_and_validates() -> None:
     assert cfg.training.eta_min == 1e-6
     assert cfg.training.batch_size == 32
     assert cfg.training.micro_batch_size == 16
+    assert cfg.training.class_weighting == "none"
     assert cfg.ensemble.eps == 1e-6
     assert cfg.shelf_life.rsl_base_hours == [168.0, 72.0, 24.0, 0.0]
     assert cfg.shelf_life.q10 == 2.1

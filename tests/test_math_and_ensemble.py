@@ -11,6 +11,7 @@ from food_spoilage.ensemble.fusion import UncertaintyAwareEnsemble
 from food_spoilage.exceptions import InvalidInputError
 from food_spoilage.math_utils.information_theory import (
     compute_inverse_entropy_weights,
+    compute_normalized_entropy,
     compute_shannon_entropy,
     compute_softmax_probabilities,
     equal_weight_fusion,
@@ -43,6 +44,9 @@ def test_shannon_entropy_hand_calculated_distributions() -> None:
     expected = torch.tensor([0.0, 1.0, 2.0], dtype=torch.float32)
     assert torch.allclose(h, expected, atol=1e-6)
     assert torch.isfinite(h).all()
+
+    u = compute_normalized_entropy(probs)
+    assert torch.allclose(u, torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32), atol=1e-6)
 
 
 def test_dynamic_weights_and_fused_probs_exact_manual_case() -> None:

@@ -71,6 +71,26 @@ def _build_optimizer(model: SpoilageBackbone, cfg: AppConfig) -> torch.optim.Ada
     )
 
 
+def compute_balanced_class_weights(
+    labels: list[int] | tuple[int, ...],
+    num_classes: int = 4,
+) -> torch.Tensor:
+    """Compute inverse-frequency balanced class weights N / (C * count_c), normalized to mean 1.0."""
+    counts = [0] * num_classes
+    for lbl in labels:
+        idx = int(lbl)
+        if 0 <= idx < num_classes:
+            counts[idx] += 1
+    total = sum(counts)
+    raw = [
+        (total / (num_classes * c)) if c > 0 else 1.0
+        for c in counts
+    ]
+    mean_w = sum(raw) / max(len(raw), 1)
+    normed = [w / max(mean_w, 1e-8) for w in raw]
+    return torch.tensor(normed, dtype=torch.float32)
+
+
 class BackboneTrainer:
     """Trains a single SpoilageBackbone with reproducible checkpointing and full provenance."""
 
@@ -93,6 +113,7 @@ class BackboneTrainer:
             f"food_spoilage.train.{model.backbone_name}",
             log_file=self.run_dir / "train.log",
         )
+        self.class_weights_list: list[float] | None = None
         self.criterion = nn.CrossEntropyLoss()
         self.grad_accum_steps = cfg.training.batch_size // cfg.training.micro_batch_size
         self.use_amp = bool(cfg.training.use_amp and self.device.type == "cuda")
@@ -167,12 +188,31 @@ class BackboneTrainer:
         """Execute training loop with reproducible provenance saving and early stopping."""
         set_seed(self.cfg.project.seed, deterministic=self.cfg.project.deterministic)
 
+        if (
+            self.cfg.training.class_weighting == "inverse_frequency"
+            and hasattr(train_loader.dataset, "labels")
+        ):
+            weights_t = compute_balanced_class_weights(
+                list(train_loader.dataset.labels),
+                num_classes=self.cfg.data.num_classes,
+            )
+            self.class_weights_list = [float(x) for x in weights_t.tolist()]
+            self.criterion = nn.CrossEntropyLoss(weight=weights_t.to(self.device))
+            self.logger.info(
+                "Using inverse_frequency class weights: %s",
+                [round(w, 4) for w in self.class_weights_list],
+            )
+        else:
+            self.class_weights_list = None
+            self.criterion = nn.CrossEntropyLoss()
+
         run_meta = {
             "environment": get_environment_metadata(self.device),
             "reproducibility": get_reproducibility_snapshot(
                 seed=self.cfg.project.seed,
                 splits_path=self.cfg.data.splits_path,
             ),
+            "class_weights": self.class_weights_list,
             "config": asdict(self.cfg),
         }
         with (self.run_dir / "run_metadata.json").open("w", encoding="utf-8") as handle:

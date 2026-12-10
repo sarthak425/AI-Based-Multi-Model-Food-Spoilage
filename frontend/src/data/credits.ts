@@ -63,7 +63,7 @@ export const PROJECT_CREDITS: ProjectCreditsConfig = {
   projectTitle: "AI-Based Multi-Model Food Spoilage Detection",
   projectSubtitle:
     "An Uncertainty-Aware Ensemble Framework with Explainable Localization and Shelf-Life Estimation",
-  version: "v0.1.0",
+  version: "v0.2.0",
   repositoryUrl: "https://github.com/sarthak425/AI-Based-Multi-Model-Food-Spoilage",
 
   // Replace these placeholder entries with your actual project team members:

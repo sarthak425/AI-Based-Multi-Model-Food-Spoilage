@@ -16,9 +16,13 @@ from food_spoilage.shelf_life.rsl import (
 
 
 def test_rsl_exact_research_equation_cases() -> None:
-    # Stage 0, p_spoil = 0, T = 4°C -> 168.0 h
+    # Stage 0, p_spoil = 0, T = 4°C -> 168.0 h (7.0 days)
     res0 = estimate_rsl_single(torch.tensor([1.0, 0.0, 0.0, 0.0]), t_amb_celsius=4.0)
     assert math.isclose(res0.rsl_hours, 168.0, rel_tol=1e-6)
+    assert math.isclose(res0.rsl_days, 7.0, rel_tol=1e-6)
+    assert res0.assumptions["heuristic_banner"] == "HEURISTIC ESTIMATE - NOT EXPERIMENTALLY VALIDATED"
+    assert "formula" in res0.assumptions
+    assert len(res0.assumptions["limitations"]) >= 3
     assert res0.warnings == []
 
     # Stage 0, p_spoil = 0, T = 14°C -> 168.0 * 2.1^(-1) = 80.0 h

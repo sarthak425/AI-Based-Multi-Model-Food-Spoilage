@@ -7,7 +7,10 @@ import pytest
 import torch
 
 from food_spoilage.config import SUPPORTED_BACKBONES
-from food_spoilage.explainability.faithfulness import compute_deletion_insertion_auc
+from food_spoilage.explainability.faithfulness import (
+    compute_deletion_insertion_auc,
+    compute_ensemble_deletion_insertion,
+)
 from food_spoilage.explainability.gradcam_pp import (
     GradCAMPlusPlus,
     generate_ensemble_gradcam_pp,
@@ -60,6 +63,8 @@ def test_ensemble_gradcam_pp_and_faithfulness() -> None:
     assert res.ensemble_heatmap.shape == (2, 224, 224)
     assert ((res.ensemble_heatmap >= 0.0) & (res.ensemble_heatmap <= 1.0)).all()
     assert len(res.ensemble_overlays) == 2
+    assert len(res.ensemble_raw_heatmaps_rgb) == 2
+    assert set(res.raw_heatmaps_rgb_by_model.keys()) == set(SUPPORTED_BACKBONES)
 
     auc = compute_deletion_insertion_auc(
         models["mobilenet_v2"],
@@ -70,4 +75,18 @@ def test_ensemble_gradcam_pp_and_faithfulness() -> None:
     )
     assert 0.0 <= auc["deletion_auc"] <= 1.0
     assert 0.0 <= auc["insertion_auc"] <= 1.0
+    assert len(auc["fractions"]) == 5
+    assert len(auc["deletion_curve"]) == 5
+    assert len(auc["insertion_curve"]) == 5
+
+    ens_auc = compute_ensemble_deletion_insertion(
+        models=models,
+        image_tensor=x[:1],
+        heatmap=res.ensemble_heatmap[0],
+        target_class=0,
+        steps=4,
+    )
+    assert 0.0 <= ens_auc["deletion_auc"] <= 1.0
+    assert 0.0 <= ens_auc["insertion_auc"] <= 1.0
+    assert len(ens_auc["deletion_curve"]) == 5
 
