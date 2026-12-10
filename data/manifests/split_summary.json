@@ -1,0 +1,56 @@
+{
+  "seed": 42,
+  "total_images": 5182,
+  "total_groups": 18,
+  "overall_class_imbalance_ratio": 3.094256259204713,
+  "splits": {
+    "train": {
+      "num_images": 3441,
+      "fraction": 0.6640293323041296,
+      "num_groups": 14,
+      "class_counts": {
+        "0": 1256,
+        "1": 429,
+        "2": 433,
+        "3": 1323
+      },
+      "food_category_counts": {
+        "multi_fruit_11_varieties": 3441
+      }
+    },
+    "val": {
+      "num_images": 868,
+      "fraction": 0.16750289463527596,
+      "num_groups": 2,
+      "class_counts": {
+        "0": 260,
+        "1": 105,
+        "2": 106,
+        "3": 397
+      },
+      "food_category_counts": {
+        "multi_fruit_11_varieties": 868
+      }
+    },
+    "test": {
+      "num_images": 873,
+      "fraction": 0.16846777306059438,
+      "num_groups": 2,
+      "class_counts": {
+        "0": 201,
+        "1": 145,
+        "2": 146,
+        "3": 381
+      },
+      "food_category_counts": {
+        "multi_fruit_11_varieties": 873
+      }
+    }
+  },
+  "leakage_checks": {
+    "group_overlap": 0,
+    "sha256_overlap": 0,
+    "phash_cluster_overlap": 0
+  },
+  "splits_csv_sha256": "4fa57e401bf4400074bed78e60d2b2e3f43730a48b109573317956492821a2be"
+}

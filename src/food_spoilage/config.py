@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from food_spoilage.constants import STAGE_NAMES
 from food_spoilage.exceptions import ConfigurationError
 
 SUPPORTED_BACKBONES = ("efficientnet_b0", "mobilenet_v2", "densenet121")
@@ -40,19 +41,14 @@ class DataConfig:
     processed_dir: str = "data/processed"
     manifest_path: str = "data/manifests/master_manifest.csv"
     splits_path: str = "data/manifests/splits.csv"
+    split_summary_path: str = "data/manifests/split_summary.json"
+    dataset_metadata_path: str = "data/manifests/dataset_metadata.json"
     image_size: int = 224
     resize_strategy: str = "direct_bilinear"
     imagenet_mean: list[float] = field(default_factory=lambda: [0.485, 0.456, 0.406])
     imagenet_std: list[float] = field(default_factory=lambda: [0.229, 0.224, 0.225])
     num_classes: int = 4
-    class_names: dict[int, str] = field(
-        default_factory=lambda: {
-            0: "Fresh (80-100%)",
-            1: "Consume Soon (50-79%)",
-            2: "Early Spoilage (20-49%)",
-            3: "Spoiled (<20%)",
-        }
-    )
+    class_names: dict[int, str] = field(default_factory=lambda: dict(STAGE_NAMES))
     split_ratios: dict[str, float] = field(
         default_factory=lambda: {"train": 0.70, "val": 0.15, "test": 0.15}
     )
@@ -81,10 +77,11 @@ class TrainingConfig:
     t_max: int = 50
     eta_min: float = 1e-6
     batch_size: int = 32
-    micro_batch_size: int = 32
-    epochs: int = 60
+    micro_batch_size: int = 16
+    epochs: int = 50
+    early_stopping_patience: int | None = 12
     loss: str = "cross_entropy"
-    use_amp: bool = False
+    use_amp: bool = True
     grad_clip_norm: float | None = None
     checkpoint_metric: str = "val_macro_f1"
 
@@ -93,6 +90,10 @@ class TrainingConfig:
 class EnsembleConfig:
     eps: float = 1e-6
     log_base: int = 2
+    use_calibration: bool = True
+    entropy_clip_min: float = 0.05
+    abstention_entropy_threshold: float | None = 1.25
+    abstention_min_confidence: float | None = 0.45
 
 
 @dataclass
@@ -110,9 +111,10 @@ class ShelfLifeConfig:
     rsl_base_hours: list[float] = field(default_factory=lambda: [168.0, 72.0, 24.0, 0.0])
     q10: float = 2.1
     t_ref_celsius: float = 4.0
-    default_t_amb_celsius: float = 4.0
+    default_t_amb_celsius: float | None = None
     biological_warning_min_c: float = 0.0
     biological_warning_max_c: float = 50.0
+    validation_status: str = "heuristic_unvalidated"
 
 
 @dataclass
@@ -140,7 +142,7 @@ def _merge_dataclass(cls: type[Any], raw: dict[str, Any] | None) -> Any:
     if not isinstance(raw, dict):
         raise ConfigurationError(f"Expected mapping for {cls.__name__}, got {type(raw).__name__}.")
     kwargs: dict[str, Any] = {}
-    for field_name, field_obj in cls.__dataclass_fields__.items():
+    for field_name in cls.__dataclass_fields__:
         if field_name in raw:
             val = raw[field_name]
             if field_name == "augmentation" and isinstance(val, dict):
@@ -168,7 +170,11 @@ def validate_config(cfg: AppConfig) -> None:
     if any(s <= 0 for s in cfg.data.imagenet_std):
         raise ConfigurationError("data.imagenet_std values must be strictly positive.")
     if cfg.data.num_classes != 4 or cfg.models.num_classes != 4:
-        raise ConfigurationError("Paper specifies four freshness stages (num_classes must equal 4).")
+        raise ConfigurationError("Four freshness stages required (num_classes must equal 4).")
+    if cfg.data.class_names != STAGE_NAMES:
+        raise ConfigurationError(
+            "data.class_names must match canonical STAGE_NAMES ordering across codebase, API, and UI."
+        )
 
     ratios = cfg.data.split_ratios
     if set(ratios.keys()) != {"train", "val", "test"}:
@@ -192,10 +198,15 @@ def validate_config(cfg: AppConfig) -> None:
         raise ConfigurationError("micro_batch_size cannot exceed batch_size.")
     if cfg.training.batch_size % cfg.training.micro_batch_size != 0:
         raise ConfigurationError(
-            "training.batch_size must be divisible by training.micro_batch_size for exact gradient accumulation."
+            "training.batch_size must be divisible by training.micro_batch_size."
         )
     if cfg.training.epochs <= 0 or cfg.training.t_max <= 0:
         raise ConfigurationError("training.epochs and training.t_max must be positive.")
+    if cfg.training.scheduler == "cosine_annealing" and cfg.training.t_max != cfg.training.epochs:
+        raise ConfigurationError(
+            f"CosineAnnealingLR t_max ({cfg.training.t_max}) must equal epochs ({cfg.training.epochs}) "
+            "to avoid unintended learning-rate rebound."
+        )
     if cfg.training.lr <= 0 or cfg.training.eta_min < 0 or cfg.training.weight_decay < 0:
         raise ConfigurationError("Invalid learning rate, eta_min, or weight_decay.")
     if cfg.training.checkpoint_metric not in ("val_macro_f1", "val_loss"):
@@ -203,10 +214,10 @@ def validate_config(cfg: AppConfig) -> None:
             f"Invalid training.checkpoint_metric: {cfg.training.checkpoint_metric}"
         )
 
-    if cfg.ensemble.eps <= 0.0:
-        raise ConfigurationError("ensemble.eps must be > 0.")
+    if cfg.ensemble.eps <= 0.0 or cfg.ensemble.entropy_clip_min <= 0.0:
+        raise ConfigurationError("ensemble.eps and ensemble.entropy_clip_min must be > 0.")
     if cfg.ensemble.log_base != 2:
-        raise ConfigurationError("Paper specifies Shannon entropy in base-2 logarithm (log_base=2).")
+        raise ConfigurationError("Shannon entropy requires base-2 logarithm (log_base=2).")
 
     if cfg.explainability.target_mode not in ("ensemble_predicted", "individual_predicted"):
         raise ConfigurationError(
@@ -221,6 +232,10 @@ def validate_config(cfg: AppConfig) -> None:
         raise ConfigurationError("shelf_life.rsl_base_hours entries cannot be negative.")
     if cfg.shelf_life.q10 <= 0.0:
         raise ConfigurationError("shelf_life.q10 must be strictly positive.")
+    if cfg.shelf_life.validation_status not in ("heuristic_unvalidated", "empirically_validated"):
+        raise ConfigurationError(
+            f"Invalid shelf_life.validation_status: {cfg.shelf_life.validation_status}"
+        )
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
@@ -257,4 +272,3 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     )
     validate_config(cfg)
     return cfg
-

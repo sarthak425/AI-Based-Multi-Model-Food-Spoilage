@@ -151,9 +151,9 @@ export const PROJECT_CREDITS: ProjectCreditsConfig = {
     },
     {
       title: "Temperature-Aware Remaining Shelf-Life (Q10 Kinetics)",
-      citation: "First-Order Q10 Biological Degradation Model",
+      citation: "First-Order Q10 Biological Degradation Model (Manual Software Input)",
       equationNote:
-        "RSL = RSL_base(S_pred) * (1 - p_spoil) * 2.1^((4 - T_amb) / 10)",
+        "RSL = RSL_base(S_pred) * (1 - p_spoil) * 2.1^((4 - T_amb) / 10) [Heuristic unless validated]",
     },
   ],
 
@@ -162,22 +162,15 @@ export const PROJECT_CREDITS: ProjectCreditsConfig = {
       name: "FruQ-DB (Fruit Quality Database)",
       license: "CC BY 4.0",
       usageNote:
-        "Referenced multi-fruit time-lapse benchmark (3 native tiers; requires Stage 1/2 sub-grading & video-group split).",
-      url: "https://zenodo.org",
+        "Primary multi-fruit dataset (Zenodo DOI: 10.5281/zenodo.7224690); 5,647 224x224 images across 11 produce varieties with documented Mild Stage 1/2 reconciliation.",
+      url: "https://zenodo.org/records/7224690",
     },
     {
       name: "AgriFreshNET Freshness & Shelf-Life Dataset",
       license: "CC BY 4.0",
       usageNote:
-        "Referenced produce benchmark with post-harvest shelf-life day metadata (Mendeley Data).",
-      url: "https://data.mendeley.com",
-    },
-    {
-      name: "Banana Ripening Longitudinal Datasets",
-      license: "CC BY 4.0",
-      usageNote:
-        "Referenced longitudinal specimen-tracked benchmarks requiring specimen-level group splitting.",
-      url: "https://data.mendeley.com",
+        "Referenced future validation source for post-harvest shelf-life day regression (Mendeley DOI: 10.17632/42m5tb7yv9.1).",
+      url: "https://data.mendeley.com/datasets/42m5tb7yv9",
     },
   ],
 

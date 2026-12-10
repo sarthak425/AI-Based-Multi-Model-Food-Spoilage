@@ -1,4 +1,4 @@
-"""CLI for single-image inference, Grad-CAM++ localization, and RSL estimation."""
+"""CLI for single-image inference, Grad-CAM++ localization, and optional manual-temperature RSL."""
 
 from __future__ import annotations
 
@@ -6,35 +6,44 @@ import argparse
 import json
 from pathlib import Path
 
+from food_spoilage.config import load_config
 import numpy as np
 
-from food_spoilage.config import load_config
 from food_spoilage.inference.predictor import FoodSpoilagePredictor, save_explanation_panel
 from food_spoilage.utils.logging import get_logger
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Predict food freshness stage, Grad-CAM++ heatmaps, and RSL."
+        description="Predict food freshness stage, uncertainty, Grad-CAM++, and optional manual RSL."
     )
     parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
     parser.add_argument("--image", type=Path, required=True)
-    parser.add_argument("--t-amb", type=float, default=None, help="Ambient temperature (°C).")
-    parser.add_argument("--effnet-ckpt", type=Path, required=True)
-    parser.add_argument("--mobilenet-ckpt", type=Path, required=True)
-    parser.add_argument("--densenet-ckpt", type=Path, required=True)
+    parser.add_argument(
+        "--t-amb",
+        type=float,
+        default=None,
+        help="Optional manual ambient temperature (°C). Omit for visual classification only.",
+    )
+    parser.add_argument("--effnet-ckpt", type=Path, default=None)
+    parser.add_argument("--mobilenet-ckpt", type=Path, default=None)
+    parser.add_argument("--densenet-ckpt", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/predictions"))
     parser.add_argument("--no-explain", action="store_true")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     logger = get_logger("food_spoilage.predict")
+    base_out = Path(cfg.project.output_dir)
 
     predictor = FoodSpoilagePredictor.from_checkpoints(
         checkpoint_paths={
-            "efficientnet_b0": args.effnet_ckpt,
-            "mobilenet_v2": args.mobilenet_ckpt,
-            "densenet121": args.densenet_ckpt,
+            "efficientnet_b0": args.effnet_ckpt
+            or (base_out / "efficientnet_b0" / "checkpoints" / "best_efficientnet_b0.pt"),
+            "mobilenet_v2": args.mobilenet_ckpt
+            or (base_out / "mobilenet_v2" / "checkpoints" / "best_mobilenet_v2.pt"),
+            "densenet121": args.densenet_ckpt
+            or (base_out / "densenet121" / "checkpoints" / "best_densenet121.pt"),
         },
         cfg=cfg,
     )
@@ -52,7 +61,7 @@ def main() -> None:
     with json_out.open("w", encoding="utf-8") as handle:
         json.dump(pred.to_summary_dict(), handle, indent=2)
 
-    if not args.no_explain:
+    if not args.no_explain and pred.gradcam_status == "ok":
         panel_out = args.output_dir / f"{stem}_gradcam_panel.png"
         save_explanation_panel(
             aligned_rgb=np.asarray(aligned_rgbs[0], dtype=np.uint8),
@@ -61,16 +70,22 @@ def main() -> None:
         )
         logger.info("Saved Grad-CAM++ panel to %s", panel_out)
 
+    rsl_msg = (
+        f"RSL~={pred.rsl_hours:.2f} h @ {pred.t_amb_celsius:.1f}°C ({pred.rsl_validation_status})"
+        if pred.rsl_hours is not None and pred.t_amb_celsius is not None
+        else "RSL skipped (no manual temperature)"
+    )
     logger.info(
-        "Prediction: Stage %d (%s) | RSL=%.2f h @ %.1f°C | Summary=%s",
+        "Stage %d (%s) | conf=%.3f H=%.3f bits | review=%s | %s | Summary=%s",
         pred.predicted_stage,
         pred.predicted_label,
-        pred.rsl_hours,
-        pred.t_amb_celsius,
+        pred.top_confidence,
+        pred.fused_entropy_bits,
+        pred.review_required,
+        rsl_msg,
         json_out,
     )
 
 
 if __name__ == "__main__":
     main()
-

@@ -1,5 +1,4 @@
-# Default Configuration: AI-Based Multi-Model Food Spoilage Detection
-# All values trace directly to the Phase 1 Technical Blueprint.
+# Configuration: AI-Based Multi-Model Food Spoilage Detection (Software-Only)
 
 project:
   name: "food_spoilage_ensemble"
@@ -13,6 +12,8 @@ data:
   processed_dir: "data/processed"
   manifest_path: "data/manifests/master_manifest.csv"
   splits_path: "data/manifests/splits.csv"
+  split_summary_path: "data/manifests/split_summary.json"
+  dataset_metadata_path: "data/manifests/dataset_metadata.json"
   image_size: 224
   resize_strategy: "direct_bilinear" # "direct_bilinear" | "resize_256_center_crop"
   imagenet_mean: [0.485, 0.456, 0.406]
@@ -28,7 +29,7 @@ data:
     val: 0.15
     test: 0.15
   phash_hamming_threshold: 6
-  num_workers: 0 # Safe cross-platform default; increase (e.g. 4) on Linux/high-RAM hosts
+  num_workers: 0 # Safe Windows default; set 2-4 on Linux if desired
   pin_memory: true
   augmentation:
     random_resized_crop_scale: [0.8, 1.0]
@@ -37,8 +38,8 @@ data:
     rotation_degrees: 15.0
     brightness_jitter: 0.1
     contrast_jitter: 0.1
-    saturation_jitter: 0.0 # Disabled by default to preserve visual spoilage pigmentation
-    hue_jitter: 0.0        # Disabled strictly to avoid corrupting ripeness/browning hues
+    saturation_jitter: 0.0 # Conservative: preserved at 0.0 to protect spoilage pigments
+    hue_jitter: 0.0        # Disabled strictly to protect ripening/browning hue cues
 
 models:
   backbones:
@@ -48,7 +49,7 @@ models:
   pretrained: true
   dropout: 0.35
   num_classes: 4
-  freeze_backbone_epochs: 0 # Full fine-tuning from epoch 0
+  freeze_backbone_epochs: 0
 
 training:
   optimizer: "adamw"
@@ -56,23 +57,28 @@ training:
   weight_decay: 1.0e-2
   exclude_norm_and_bias_from_decay: false
   scheduler: "cosine_annealing"
-  t_max: 50       # Paper-specified T_max=50 (note: rebounds for epochs 51-60 if epochs=60)
+  t_max: 50       # Aligned cleanly with epochs=50 for a single full cosine cycle
   eta_min: 1.0e-6
   batch_size: 32
-  micro_batch_size: 32 # Set smaller (e.g., 8 or 16) on 4GB VRAM GPUs; uses grad accumulation
-  epochs: 60
+  micro_batch_size: 16 # Verified peak VRAM <= 1.15 GB on 4 GB GTX 1650 with 2x grad accum
+  epochs: 50
+  early_stopping_patience: 12
   loss: "cross_entropy"
-  use_amp: false
+  use_amp: true
   grad_clip_norm: null
   checkpoint_metric: "val_macro_f1" # "val_macro_f1" | "val_loss"
 
 ensemble:
   eps: 1.0e-6
   log_base: 2
+  use_calibration: true
+  entropy_clip_min: 0.05 # Alternative fusion safeguard against zero-entropy dominance
+  abstention_entropy_threshold: 1.25 # Fused predictive entropy threshold (bits) for manual review flag
+  abstention_min_confidence: 0.45    # Minimum fused top-class probability before review flag
 
 explainability:
   method: "gradcam_plus_plus"
-  target_mode: "ensemble_predicted" # "ensemble_predicted" | "individual_predicted"
+  target_mode: "ensemble_predicted"
   compute_ensemble_heatmap: true
   eps: 1.0e-7
   colormap: "jet"
@@ -82,12 +88,12 @@ shelf_life:
   rsl_base_hours: [168.0, 72.0, 24.0, 0.0]
   q10: 2.1
   t_ref_celsius: 4.0
-  default_t_amb_celsius: 4.0
+  default_t_amb_celsius: null # Optional manual input; null disables RSL unless user enters T_amb
   biological_warning_min_c: 0.0
   biological_warning_max_c: 50.0
+  validation_status: "heuristic_unvalidated"
 
 evaluation:
   ece_bins: 15
   latency_warmup_runs: 10
   latency_timed_runs: 50
-

@@ -1,5 +1,6 @@
 # Python & Virtual Environments
 .venv/
+.cuda_wheels/
 venv/
 __pycache__/
 *.py[cod]

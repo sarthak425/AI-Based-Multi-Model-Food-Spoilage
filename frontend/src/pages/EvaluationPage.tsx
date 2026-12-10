@@ -1,4 +1,4 @@
-import { Cpu, FileCheck2, Info, Layers } from "lucide-react";
+import { Activity, Cpu, FileCheck2, Layers, ShieldCheck } from "lucide-react";
 import type { EvaluationResponse, HealthResponse } from "../types/api";
 
 interface EvaluationPageProps {
@@ -15,8 +15,8 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
       <div className="page-header" style={{ marginBottom: 0 }}>
         <h1>Models &amp; Experimental Evaluation</h1>
         <p>
-          Verified backbone architecture specifications and real test-partition benchmarks loaded
-          directly from <code>outputs/evaluation/evaluation_report.json</code> (no fabricated metrics).
+          Software-only RGB evaluation results loaded strictly from saved backend artifacts
+          (no placeholder or guessed metrics).
         </p>
       </div>
 
@@ -24,7 +24,7 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
       <section className="card">
         <h2 className="card-title">
           <Layers size={18} />
-          Configured Ensemble Backbones (Dropout = 0.35, 4-Stage Output)
+          Ensemble Backbones (Dropout = 0.35, 4 Canonical Stages)
         </h2>
         <div className="grid-3">
           {(health?.backbones ?? [
@@ -46,8 +46,7 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
       </section>
 
       {evalError && (
-        <div className="banner danger">
-          <Info size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+        <div className="banner danger" role="alert">
           <span>Unable to query /api/evaluation: {evalError}</span>
         </div>
       )}
@@ -56,11 +55,11 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
         <section className="card">
           <h2 className="card-title">
             <FileCheck2 size={18} />
-            No Real Evaluation Report Generated Yet
+            No Evaluation Report Available Yet
           </h2>
           <p style={{ color: "var(--text-muted)", marginTop: 0 }}>
             {evalData?.message ??
-              "Prepare a labeled dataset, train all three CNN backbones, and run evaluation to populate empirical test metrics here."}
+              "Curate the dataset, train all three backbones, and run evaluation to populate empirical test metrics here."}
           </p>
           <pre
             style={{
@@ -72,27 +71,22 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
               fontSize: "0.82rem",
               margin: 0,
             }}
-          >{`# 1. Index, deduplicate & create 70/15/15 grouped splits
-.\\.venv\\Scripts\\python.exe scripts\\prepare_data.py --config configs\\default.yaml --raw-dir data\\raw\\my_dataset
+          >{`# 1. Curate FruQ-DB & create leakage-free 70/15/15 grouped splits
+.\\.venv\\Scripts\\python.exe scripts\\curate_fruq_db.py
 
 # 2. Train EfficientNetB0, MobileNetV2, and DenseNet121
 .\\.venv\\Scripts\\python.exe scripts\\train_backbone.py --config configs\\default.yaml --splits data\\manifests\\splits.csv --backbone all
 
-# 3. Evaluate all 5 systems (3 models + Equal Baseline + Dynamic Entropy Ensemble)
-.\\.venv\\Scripts\\python.exe scripts\\evaluate_ensemble.py \\
-  --config configs\\default.yaml \\
-  --splits data\\manifests\\splits.csv \\
-  --effnet-ckpt outputs\\efficientnet_b0\\checkpoints\\best_efficientnet_b0.pt \\
-  --mobilenet-ckpt outputs\\mobilenet_v2\\checkpoints\\best_mobilenet_v2.pt \\
-  --densenet-ckpt outputs\\densenet121\\checkpoints\\best_densenet121.pt`}</pre>
+# 3. Run full test-set evaluation, calibration & robustness suite
+.\\.venv\\Scripts\\python.exe scripts\\evaluate_ensemble.py --config configs\\default.yaml --splits data\\manifests\\splits.csv`}</pre>
         </section>
       ) : (
         <>
-          {/* Real Benchmark Table */}
+          {/* Held-out Test Metrics */}
           <section className="card">
             <h2 className="card-title">
               <FileCheck2 size={18} />
-              Held-Out Test Partition Comparison ({report.uncertainty_diagnostics.num_samples} samples)
+              Untouched Test Partition Comparison ({report.uncertainty_diagnostics.num_samples} samples)
             </h2>
             <div className="table-wrap">
               <table className="data-table">
@@ -100,8 +94,8 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
                   <tr>
                     <th>System</th>
                     <th>Accuracy</th>
-                    <th>Macro Precision</th>
-                    <th>Macro Recall</th>
+                    <th>Macro P</th>
+                    <th>Macro R</th>
                     <th>Macro F1</th>
                     <th>ROC-AUC (OvR)</th>
                     <th>ECE ↓</th>
@@ -130,10 +124,107 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
             </div>
           </section>
 
-          {/* Uncertainty Diagnostics & Latency */}
+          {/* Calibration & Fusion Strategy Validation */}
+          {report.calibration_analysis && (
+            <section className="card">
+              <h2 className="card-title">
+                <ShieldCheck size={18} />
+                Temperature Calibration &amp; Uncertainty Fusion Validation
+              </h2>
+              <div className="preset-row" style={{ marginBottom: "0.9rem" }}>
+                {Object.entries(report.calibration_analysis.temperatures).map(([name, t]) => (
+                  <span key={name} className="tag-pill mono">
+                    {name}: T = {t.toFixed(3)}
+                  </span>
+                ))}
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Fusion Strategy</th>
+                      <th>Accuracy</th>
+                      <th>ECE ↓</th>
+                      <th>Brier ↓</th>
+                      <th>NLL ↓</th>
+                      <th>Entropy-Correct Spearman</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(report.calibration_analysis.fusion_comparison).map(([name, s]) => (
+                      <tr key={name}>
+                        <td className="mono" style={{ fontWeight: 600 }}>
+                          {name}
+                        </td>
+                        <td className="mono">{(s.accuracy * 100).toFixed(2)}%</td>
+                        <td className="mono">{s.ece.toFixed(4)}</td>
+                        <td className="mono">{s.brier_score.toFixed(4)}</td>
+                        <td className="mono">{s.nll.toFixed(4)}</td>
+                        <td className="mono">
+                          {s.entropy_accuracy?.spearman_entropy_vs_correctness !== null &&
+                          s.entropy_accuracy?.spearman_entropy_vs_correctness !== undefined
+                            ? s.entropy_accuracy.spearman_entropy_vs_correctness.toFixed(4)
+                            : "N/A"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* Perturbation Robustness & OOD */}
+          {report.robustness && (
+            <section className="card">
+              <h2 className="card-title">
+                <Activity size={18} />
+                Robustness Stress Tests &amp; OOD Uncertainty Rejection
+              </h2>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Condition</th>
+                      <th>Dyn Ensemble Acc</th>
+                      <th>Equal Ensemble Acc</th>
+                      <th>Mean Entropy (bits)</th>
+                      <th>Manual Review Flagged</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(report.robustness).map(([cond, r]) => (
+                      <tr key={cond}>
+                        <td className="mono" style={{ fontWeight: 600 }}>
+                          {cond}
+                        </td>
+                        <td className="mono">{(r.dynamic_ensemble_accuracy * 100).toFixed(2)}%</td>
+                        <td className="mono">{(r.equal_ensemble_accuracy * 100).toFixed(2)}%</td>
+                        <td className="mono">{r.mean_fused_entropy_bits.toFixed(3)}</td>
+                        <td className="mono">{(r.manual_review_rate * 100).toFixed(1)}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {report.ood_uncertainty && (
+                <div className="banner info" style={{ marginTop: "0.9rem", marginBottom: 0 }}>
+                  <span>
+                    <strong>Synthetic OOD Probes ({report.ood_uncertainty.num_ood_probes}):</strong>{" "}
+                    Mean entropy = {report.ood_uncertainty.mean_fused_entropy_bits.toFixed(3)} bits ·
+                    Mean top confidence = {(report.ood_uncertainty.mean_top_confidence * 100).toFixed(1)}% ·
+                    Flagged for manual review ={" "}
+                    {(report.ood_uncertainty.manual_review_rejection_rate * 100).toFixed(1)}%
+                  </span>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Disagreement & Latency */}
           <div className="grid-2">
             <section className="card">
-              <h3 className="card-title">Uncertainty &amp; Disagreement Diagnostics</h3>
+              <h3 className="card-title">Disagreement Diagnostics</h3>
               <div className="bar-row">
                 <div className="bar-header">
                   <span>Inter-Model Disagreement Rate</span>
@@ -160,7 +251,7 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
               <section className="card">
                 <h3 className="card-title">
                   <Cpu size={17} />
-                  Batch=1 Inference Latency ({report.benchmarks_batch1.device})
+                  Batch=1 Software Inference Latency ({report.benchmarks_batch1.device})
                 </h3>
                 <div className="table-wrap">
                   <table className="data-table">

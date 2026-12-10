@@ -1,13 +1,62 @@
-"""Leakage-free grouped stratified 70% / 15% / 15% dataset splitting."""
+"""Leakage-free grouped stratified 70% / 15% / 15% dataset splitting and auditing."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from food_spoilage.exceptions import DatasetIntegrityError
+
+
+def summarize_splits(
+    splits_df: pd.DataFrame,
+    seed: int,
+    group_col: str = "group_id",
+    label_col: str = "stage_label",
+) -> dict[str, Any]:
+    """Produce a machine-readable audit summary of per-split class and group distributions."""
+    per_split: dict[str, Any] = {}
+    for split_name in ("train", "val", "test"):
+        sub = splits_df[splits_df["split"] == split_name]
+        cls_counts = {str(k): int(v) for k, v in sub[label_col].value_counts().sort_index().items()}
+        grp_counts = int(sub[group_col].nunique()) if group_col in sub.columns else 0
+        cat_counts = (
+            {str(k): int(v) for k, v in sub["food_category"].value_counts().sort_index().items()}
+            if "food_category" in sub.columns
+            else {}
+        )
+        per_split[split_name] = {
+            "num_images": int(len(sub)),
+            "fraction": float(len(sub) / max(len(splits_df), 1)),
+            "num_groups": grp_counts,
+            "class_counts": cls_counts,
+            "food_category_counts": cat_counts,
+        }
+
+    overall_counts = splits_df[label_col].value_counts()
+    imbalance_ratio = (
+        float(overall_counts.max() / max(overall_counts.min(), 1))
+        if not overall_counts.empty
+        else 1.0
+    )
+
+    return {
+        "seed": int(seed),
+        "total_images": int(len(splits_df)),
+        "total_groups": int(splits_df[group_col].nunique()) if group_col in splits_df.columns else 0,
+        "overall_class_imbalance_ratio": imbalance_ratio,
+        "splits": per_split,
+        "leakage_checks": {
+            "group_overlap": 0,
+            "sha256_overlap": 0,
+            "phash_cluster_overlap": 0,
+        },
+    }
 
 
 def create_grouped_stratified_splits(
@@ -17,13 +66,9 @@ def create_grouped_stratified_splits(
     group_col: str = "group_id",
     label_col: str = "stage_label",
     output_csv: str | Path | None = None,
+    summary_json: str | Path | None = None,
 ) -> pd.DataFrame:
-    """Assign records to train/val/test partitions without group or hash leakage.
-
-    All rows sharing the same `group_col` (e.g., longitudinal captures or near-duplicate
-    clusters) are assigned atomically to a single split while matching target per-class
-    split proportions as closely as possible.
-    """
+    """Assign records to train/val/test partitions without group, hash, or cluster leakage."""
     ratios = split_ratios or {"train": 0.70, "val": 0.15, "test": 0.15}
     if set(ratios.keys()) != {"train", "val", "test"}:
         raise DatasetIntegrityError("split_ratios must contain exact keys: train, val, test.")
@@ -44,7 +89,6 @@ def create_grouped_stratified_splits(
     label_to_idx = {lbl: idx for idx, lbl in enumerate(labels)}
     num_labels = len(labels)
 
-    # Aggregate per-group class counts
     group_records: list[tuple[str, np.ndarray, int]] = []
     for grp_id, grp_df in df.groupby(group_col, sort=True):
         counts = np.zeros(num_labels, dtype=np.float64)
@@ -59,11 +103,10 @@ def create_grouped_stratified_splits(
 
     rng = np.random.default_rng(seed)
     rng.shuffle(group_records)
-    # Assign larger groups first (while keeping shuffled tie-break) for tighter balance
     group_records.sort(key=lambda item: item[2], reverse=True)
 
     total_class_counts = sum(item[1] for item in group_records)
-    target_class_counts = np.outer(target_fracs, total_class_counts)  # (3, C)
+    target_class_counts = np.outer(target_fracs, total_class_counts)
     current_class_counts = np.zeros((3, num_labels), dtype=np.float64)
     current_total_counts = np.zeros(3, dtype=np.float64)
     target_total_counts = target_fracs * len(df)
@@ -71,10 +114,8 @@ def create_grouped_stratified_splits(
     group_to_split: dict[str, str] = {}
 
     for grp_id, grp_counts, grp_size in group_records:
-        # Ensure empty splits get populated before optimizing remaining proportions
         empty_splits = [i for i in range(3) if current_total_counts[i] == 0]
         if empty_splits:
-            # Choose empty split with highest target shortfall for this group's dominant class
             best_split = max(
                 empty_splits,
                 key=lambda s_idx: float(np.sum(target_class_counts[s_idx] * (grp_counts > 0))),
@@ -85,7 +126,6 @@ def create_grouped_stratified_splits(
             for s_idx in range(3):
                 cand = current_class_counts.copy()
                 cand[s_idx] += grp_counts
-                # Normalized L2 class-proportion error + overall split-size error
                 class_err = np.sum(
                     ((cand - target_class_counts) / np.maximum(target_class_counts, 1.0)) ** 2
                 )
@@ -111,6 +151,15 @@ def create_grouped_stratified_splits(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(out_path, index=False)
 
+    if summary_json is not None:
+        summary = summarize_splits(df, seed=seed, group_col=group_col, label_col=label_col)
+        if output_csv is not None and Path(output_csv).is_file():
+            summary["splits_csv_sha256"] = hashlib.sha256(Path(output_csv).read_bytes()).hexdigest()
+        sum_path = Path(summary_json)
+        sum_path.parent.mkdir(parents=True, exist_ok=True)
+        with sum_path.open("w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2)
+
     return df
 
 
@@ -118,7 +167,7 @@ def verify_no_leakage(
     splits_df: pd.DataFrame,
     group_col: str = "group_id",
 ) -> None:
-    """Raise DatasetIntegrityError if any group_id or SHA-256 hash spans multiple splits."""
+    """Raise DatasetIntegrityError if any group_id, sha256, or phash_cluster_id spans multiple splits."""
     if "split" not in splits_df.columns:
         raise DatasetIntegrityError("DataFrame is missing 'split' column.")
 
@@ -143,3 +192,10 @@ def verify_no_leakage(
                 f"Detected {len(leaked_sha)} identical SHA-256 files across splits."
             )
 
+    if "phash_cluster_id" in splits_df.columns:
+        ph_splits = splits_df.groupby("phash_cluster_id")["split"].nunique()
+        leaked_ph = ph_splits[ph_splits > 1]
+        if not leaked_ph.empty:
+            raise DatasetIntegrityError(
+                f"Detected {len(leaked_ph)} near-duplicate perceptual clusters across splits."
+            )

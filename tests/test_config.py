@@ -19,13 +19,16 @@ def test_default_yaml_loads_and_validates() -> None:
     assert cfg.training.lr == 1e-4
     assert cfg.training.weight_decay == 1e-2
     assert cfg.training.t_max == 50
+    assert cfg.training.epochs == 50
     assert cfg.training.eta_min == 1e-6
     assert cfg.training.batch_size == 32
-    assert cfg.training.epochs == 60
+    assert cfg.training.micro_batch_size == 16
     assert cfg.ensemble.eps == 1e-6
     assert cfg.shelf_life.rsl_base_hours == [168.0, 72.0, 24.0, 0.0]
     assert cfg.shelf_life.q10 == 2.1
     assert cfg.shelf_life.t_ref_celsius == 4.0
+    assert cfg.shelf_life.default_t_amb_celsius is None
+    assert cfg.shelf_life.validation_status == "heuristic_unvalidated"
 
 
 def test_invalid_yaml_configs_raise(tmp_path: Path) -> None:
@@ -45,6 +48,14 @@ def test_invalid_yaml_configs_raise(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError):
         load_config(bad_batch)
 
+    bad_sched = tmp_path / "bad_sched.yaml"
+    bad_sched.write_text(
+        "training:\n  epochs: 60\n  t_max: 50\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError):
+        load_config(bad_sched)
+
     bad_backbone = tmp_path / "bad_backbone.yaml"
     bad_backbone.write_text(
         "models:\n  backbones: ['resnet50']\n",
@@ -52,4 +63,3 @@ def test_invalid_yaml_configs_raise(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigurationError):
         load_config(bad_backbone)
-

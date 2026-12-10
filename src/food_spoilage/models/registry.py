@@ -1,4 +1,4 @@
-"""Model factory and PyTorch state-dictionary checkpoint management."""
+"""Model factory, checkpoint serialization, and canonical class verification."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from food_spoilage.config import AppConfig
+from food_spoilage.datasets.labeling import STAGE_NAMES
 from food_spoilage.exceptions import CheckpointError
 from food_spoilage.models.backbones import SpoilageBackbone
 
@@ -59,14 +60,16 @@ def save_checkpoint(
     optimizer_state: dict[str, Any] | None = None,
     scheduler_state: dict[str, Any] | None = None,
     cfg: AppConfig | None = None,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> Path:
-    """Serialize a SpoilageBackbone state_dict and reproducibility metadata."""
+    """Serialize a SpoilageBackbone state_dict, class order, and reproducibility metadata."""
     ckpt_path = Path(path)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
 
     payload: dict[str, Any] = {
         "backbone_name": model.backbone_name,
         "num_classes": model.num_classes,
+        "class_names": dict(STAGE_NAMES),
         "dropout": model.dropout_rate,
         "epoch": int(epoch),
         "model_state_dict": model.state_dict(),
@@ -79,6 +82,8 @@ def save_checkpoint(
         payload["scheduler_state_dict"] = scheduler_state
     if cfg is not None:
         payload["config"] = asdict(cfg)
+    if extra_metadata:
+        payload.update(extra_metadata)
 
     torch.save(payload, ckpt_path)
     return ckpt_path
@@ -90,7 +95,7 @@ def load_checkpoint(
     expected_backbone: str | None = None,
     strict: bool = True,
 ) -> tuple[SpoilageBackbone, dict[str, Any]]:
-    """Load a SpoilageBackbone from a serialized PyTorch state_dict checkpoint."""
+    """Load a SpoilageBackbone and validate backbone name, 4-class dimension, and class order."""
     ckpt_path = Path(path)
     if not ckpt_path.is_file():
         raise CheckpointError(f"Checkpoint file not found: {ckpt_path}")
@@ -111,11 +116,23 @@ def load_checkpoint(
             f"Expected backbone '{expected_backbone}', but checkpoint '{ckpt_path}' stores '{backbone_name}'."
         )
 
+    num_classes = int(payload.get("num_classes", 4))
+    if num_classes != 4:
+        raise CheckpointError(f"Checkpoint '{ckpt_path}' has num_classes={num_classes}, expected 4.")
+
+    ckpt_classes = payload.get("class_names")
+    if ckpt_classes is not None:
+        normalized_classes = {int(k): str(v) for k, v in ckpt_classes.items()}
+        if normalized_classes != STAGE_NAMES:
+            raise CheckpointError(
+                f"Checkpoint '{ckpt_path}' class_names mismatch canonical STAGE_NAMES."
+            )
+
     model = build_backbone(
         backbone_name=backbone_name,
         pretrained=False,
         dropout=float(payload.get("dropout", 0.35)),
-        num_classes=int(payload.get("num_classes", 4)),
+        num_classes=num_classes,
         device=device,
     )
     try:
@@ -125,4 +142,3 @@ def load_checkpoint(
 
     model.eval()
     return model, payload
-

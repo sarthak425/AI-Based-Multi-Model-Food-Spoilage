@@ -1,17 +1,14 @@
 """Independent training pipeline for EfficientNetB0, MobileNetV2, and DenseNet121.
 
-Follows Prompt Task 5 specifications:
-- Optimizer: AdamW (lr=1e-4, weight_decay=1e-2)
-- Scheduler: CosineAnnealingLR (T_max=50, eta_min=1e-6)
-- Loss: Categorical Cross-Entropy
-- Batch size: 32 (implemented via micro_batch_size * grad_accum_steps for low-VRAM GPUs)
-- Epochs: 60 (with best validation checkpointing)
+Implements consistent single-cycle CosineAnnealingLR (`epochs == t_max`), AdamW,
+gradient accumulation, AMP support with float32 loss computation, early stopping,
+and full reproducibility artifact logging (config, git commit, versions, split hash).
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import torch
@@ -29,7 +26,7 @@ from food_spoilage.training.callbacks import (
 )
 from food_spoilage.utils.device import get_environment_metadata, resolve_device
 from food_spoilage.utils.logging import get_logger
-from food_spoilage.utils.reproducibility import set_seed
+from food_spoilage.utils.reproducibility import get_reproducibility_snapshot, set_seed
 
 
 @dataclass
@@ -75,7 +72,7 @@ def _build_optimizer(model: SpoilageBackbone, cfg: AppConfig) -> torch.optim.Ada
 
 
 class BackboneTrainer:
-    """Trains a single SpoilageBackbone with reproducible checkpointing."""
+    """Trains a single SpoilageBackbone with reproducible checkpointing and full provenance."""
 
     def __init__(
         self,
@@ -126,7 +123,6 @@ class BackboneTrainer:
             with torch.set_grad_enabled(is_train):
                 with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
                     logits = self.model(images)
-                # Compute loss strictly in float32 for numerical stability
                 loss = self.criterion(logits.float(), targets)
 
             total_loss += float(loss.detach().item()) * batch_n
@@ -168,21 +164,19 @@ class BackboneTrainer:
         return avg_loss, acc, macro_f1
 
     def fit(self, train_loader: DataLoader, val_loader: DataLoader) -> TrainResult:
-        """Execute full training loop over `cfg.training.epochs` epochs."""
+        """Execute training loop with reproducible provenance saving and early stopping."""
         set_seed(self.cfg.project.seed, deterministic=self.cfg.project.deterministic)
 
-        env_meta = get_environment_metadata(self.device)
-        with (self.run_dir / "environment.json").open("w", encoding="utf-8") as handle:
-            json.dump(env_meta, handle, indent=2)
-
-        if self.cfg.training.epochs > self.cfg.training.t_max:
-            self.logger.warning(
-                "Config has epochs (%d) > CosineAnnealingLR t_max (%d): LR will reach eta_min "
-                "at epoch %d and increase afterward per PyTorch CosineAnnealingLR behavior.",
-                self.cfg.training.epochs,
-                self.cfg.training.t_max,
-                self.cfg.training.t_max,
-            )
+        run_meta = {
+            "environment": get_environment_metadata(self.device),
+            "reproducibility": get_reproducibility_snapshot(
+                seed=self.cfg.project.seed,
+                splits_path=self.cfg.data.splits_path,
+            ),
+            "config": asdict(self.cfg),
+        }
+        with (self.run_dir / "run_metadata.json").open("w", encoding="utf-8") as handle:
+            json.dump(run_meta, handle, indent=2)
 
         optimizer = _build_optimizer(self.model, self.cfg)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -197,11 +191,17 @@ class BackboneTrainer:
         maximize = metric_name == "val_macro_f1"
         best_score = -float("inf") if maximize else float("inf")
         best_epoch = 0
+        epochs_without_improve = 0
+        patience = self.cfg.training.early_stopping_patience
 
         best_ckpt_path = self.ckpt_dir / f"best_{self.model.backbone_name}.pt"
         last_ckpt_path = self.ckpt_dir / f"last_{self.model.backbone_name}.pt"
 
+        final_epoch = 0
+        val_loss = val_acc = val_f1 = 0.0
+
         for epoch in range(1, self.cfg.training.epochs + 1):
+            final_epoch = epoch
             if self.cfg.models.freeze_backbone_epochs > 0:
                 should_freeze = epoch <= self.cfg.models.freeze_backbone_epochs
                 self.model.set_backbone_frozen(should_freeze)
@@ -244,6 +244,7 @@ class BackboneTrainer:
             if improved:
                 best_score = candidate_val
                 best_epoch = epoch
+                epochs_without_improve = 0
                 save_checkpoint(
                     path=best_ckpt_path,
                     model=self.model,
@@ -256,16 +257,28 @@ class BackboneTrainer:
                     optimizer_state=optimizer.state_dict(),
                     scheduler_state=scheduler.state_dict(),
                     cfg=self.cfg,
+                    extra_metadata={"reproducibility": run_meta["reproducibility"]},
                 )
+            else:
+                epochs_without_improve += 1
+                if patience is not None and epochs_without_improve >= patience:
+                    self.logger.info(
+                        "Early stopping triggered at epoch %d (patience=%d, best_epoch=%d).",
+                        epoch,
+                        patience,
+                        best_epoch,
+                    )
+                    break
 
         save_checkpoint(
             path=last_ckpt_path,
             model=self.model,
-            epoch=self.cfg.training.epochs,
+            epoch=final_epoch,
             metrics={"val_loss": val_loss, "val_accuracy": val_acc, "val_macro_f1": val_f1},
             optimizer_state=optimizer.state_dict(),
             scheduler_state=scheduler.state_dict(),
             cfg=self.cfg,
+            extra_metadata={"reproducibility": run_meta["reproducibility"]},
         )
 
         csv_path, json_path = tracker.save()
@@ -286,4 +299,3 @@ class BackboneTrainer:
             history_json_path=json_path,
             curve_plot_path=curve_path,
         )
-

@@ -76,6 +76,17 @@ def test_preprocess_batch_and_train_transform() -> None:
 def test_preprocess_invalid_inputs_raise(tmp_path: Path) -> None:
     with pytest.raises(InvalidInputError):
         preprocess_image(tmp_path / "missing.jpg")
+
+    corrupt_path = tmp_path / "corrupt.png"
+    corrupt_path.write_bytes(b"\x89PNG\r\n\x1a\nCORRUPT_BODY")
+    with pytest.raises(InvalidInputError):
+        preprocess_image(corrupt_path)
+
+    unsupported_path = tmp_path / "notes.txt"
+    unsupported_path.write_text("not an image", encoding="utf-8")
+    with pytest.raises(InvalidInputError):
+        preprocess_image(unsupported_path)
+
     with pytest.raises(InvalidInputError):
         preprocess_image(np.zeros((0, 0, 3), dtype=np.uint8))
     with pytest.raises(InvalidInputError):

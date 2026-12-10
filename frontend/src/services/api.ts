@@ -26,12 +26,14 @@ export async function fetchHealth(): Promise<HealthResponse> {
 
 export async function predictSpoilage(
   file: File,
-  tAmbCelsius: number,
+  tAmbCelsius: number | null,
   explain: boolean,
 ): Promise<PredictionResponse> {
   const form = new FormData();
   form.append("file", file);
-  form.append("t_amb", String(tAmbCelsius));
+  if (tAmbCelsius !== null) {
+    form.append("t_amb", String(tAmbCelsius));
+  }
   form.append("explain", String(explain));
 
   const res = await fetch(`${API_BASE}/api/predict`, {

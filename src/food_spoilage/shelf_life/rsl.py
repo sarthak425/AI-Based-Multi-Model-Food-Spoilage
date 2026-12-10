@@ -1,25 +1,24 @@
-"""Temperature-aware Remaining Shelf-Life (RSL) estimation.
+"""Temperature-aware Remaining Shelf-Life (RSL) estimation and validation helpers.
 
-Implements the exact research equation from Prompt Section 1.E without alteration:
+Implements the exact Q10 equation without silent modification:
 
     RSL = RSL_base(S_pred) * (1 - p_spoil) * Q10^((T_ref - T_amb) / 10)
 
-Where:
-    - RSL_base: [168.0, 72.0, 24.0, 0.0] hours for Stages 0..3
-    - Q10 = 2.1
-    - T_ref = 4.0 degrees Celsius
-    - p_spoil = P_fused[Stage 2] + P_fused[Stage 3]
-
-Physical and mathematical boundary warnings are surfaced explicitly in result metadata
-without silently modifying the formula output.
+Scope and Scientific Disclaimers (Priority 3, Items 9 & 10):
+- T_amb is a manual software input (not an IoT/hardware sensor reading).
+- When observed ground-truth remaining shelf-life data are absent, RSL outputs are
+  explicitly labeled `heuristic_unvalidated` and must NOT be presented as a
+  validated shelf-life prediction or food-safety guarantee.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Sequence
 
+import numpy as np
 import torch
+from scipy.stats import spearmanr
 
 from food_spoilage.exceptions import InvalidInputError
 
@@ -28,10 +27,15 @@ DEFAULT_Q10: float = 2.1
 DEFAULT_T_REF_C: float = 4.0
 ABSOLUTE_ZERO_C: float = -273.15
 
+RSL_HEURISTIC_DISCLOSURE = (
+    "Heuristic/Experimental Estimate: Uses generic baseline hours (168/72/24/0h at 4°C) and "
+    "Q10=2.1 kinetics; not calibrated against per-commodity microbiological time-to-endpoint trials."
+)
+
 
 @dataclass
 class RSLResult:
-    """Single-sample RSL output with intermediate terms and domain warnings."""
+    """Single-sample RSL output with intermediate terms, validation status, and warnings."""
 
     predicted_stage: int
     rsl_base_hours: float
@@ -40,6 +44,8 @@ class RSLResult:
     temperature_factor: float
     rsl_hours: float
     warnings: list[str]
+    validation_status: str = "heuristic_unvalidated"
+    assumptions: dict[str, Any] = field(default_factory=dict)
 
 
 def _validate_probabilities(fused_probs: torch.Tensor) -> torch.Tensor:
@@ -105,14 +111,7 @@ def estimate_rsl_batch(
     biological_warning_min_c: float = 0.0,
     biological_warning_max_c: float = 50.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[list[str]]]:
-    """Vectorized temperature-aware RSL estimation for a batch `(B, 4)`.
-
-    Returns:
-        rsl_hours: `(B,)` float32 tensor in hours.
-        p_spoil: `(B,)` float32 tensor.
-        temperature_factor: `(B,)` float32 tensor.
-        warnings_per_sample: List of warning messages per batch item.
-    """
+    """Vectorized temperature-aware RSL estimation for a batch `(B, 4)`."""
     p = _validate_probabilities(fused_probs)
     if p.ndim == 1:
         p = p.unsqueeze(0)
@@ -164,7 +163,7 @@ def estimate_rsl_batch(
         if t_val > biological_warning_max_c:
             w.append(
                 f"High ambient temperature ({t_val:.2f} °C > {biological_warning_max_c:.1f} °C): "
-                "Q10=2.1 kinetics may be unreliable under thermal cooking/denaturation."
+                "Q10=2.1 kinetics may be unreliable under thermal denaturation."
             )
         if rsl_val > base_val and base_val > 0.0:
             w.append(
@@ -183,6 +182,7 @@ def estimate_rsl_single(
     rsl_base_hours: Sequence[float] = DEFAULT_RSL_BASE_HOURS,
     q10: float = DEFAULT_Q10,
     t_ref_celsius: float = DEFAULT_T_REF_C,
+    validation_status: str = "heuristic_unvalidated",
 ) -> RSLResult:
     """Estimate RSL for a single `(4,)` or `(1, 4)` fused probability distribution."""
     p = _validate_probabilities(fused_probs)
@@ -213,5 +213,41 @@ def estimate_rsl_single(
         temperature_factor=float(temp_factor[0].item()),
         rsl_hours=float(rsl_h[0].item()),
         warnings=warns[0],
+        validation_status=validation_status,
+        assumptions={
+            "q10": float(q10),
+            "t_ref_celsius": float(t_ref_celsius),
+            "rsl_base_hours": [float(v) for v in rsl_base_hours],
+            "temperature_input_mode": "manual_software_entry",
+            "disclosure": RSL_HEURISTIC_DISCLOSURE,
+        },
     )
 
+
+def evaluate_rsl_predictions(
+    predicted_hours: Sequence[float] | np.ndarray,
+    observed_hours: Sequence[float] | np.ndarray,
+) -> dict[str, Any]:
+    """Compute regression validation metrics (MAE, RMSE, bias, Spearman r) against observed hours."""
+    pred = np.asarray(predicted_hours, dtype=np.float64)
+    obs = np.asarray(observed_hours, dtype=np.float64)
+    if pred.shape != obs.shape or pred.ndim != 1 or len(pred) == 0:
+        raise InvalidInputError("predicted_hours and observed_hours must be non-empty 1D arrays of equal length.")
+    if not (np.all(np.isfinite(pred)) and np.all(np.isfinite(obs))):
+        raise InvalidInputError("RSL regression inputs must be finite.")
+
+    err = pred - obs
+    mae = float(np.mean(np.abs(err)))
+    rmse = float(np.sqrt(np.mean(err ** 2)))
+    bias = float(np.mean(err))
+    spearman_val: float | None = None
+    if len(pred) >= 3 and np.std(pred) > 1e-12 and np.std(obs) > 1e-12:
+        spearman_val = float(spearmanr(pred, obs).statistic)
+
+    return {
+        "n_samples": int(len(pred)),
+        "mae_hours": mae,
+        "rmse_hours": rmse,
+        "mean_bias_hours": bias,
+        "spearman_r": spearman_val,
+    }

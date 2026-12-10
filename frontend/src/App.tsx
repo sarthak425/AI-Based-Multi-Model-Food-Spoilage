@@ -13,39 +13,26 @@ export default function App() {
   const [evalData, setEvalData] = useState<EvaluationResponse | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
 
+  const loadStatus = async () => {
+    try {
+      const h = await fetchHealth();
+      setHealth(h);
+      setHealthError(null);
+    } catch (err) {
+      setHealthError(err instanceof Error ? err.message : "Failed to reach API.");
+    }
+
+    try {
+      const ev = await fetchEvaluation();
+      setEvalData(ev);
+      setEvalError(null);
+    } catch (err) {
+      setEvalError(err instanceof Error ? err.message : "Failed to load evaluation.");
+    }
+  };
+
   useEffect(() => {
-    let cancelled = false;
-
-    const loadStatus = async () => {
-      try {
-        const h = await fetchHealth();
-        if (!cancelled) {
-          setHealth(h);
-          setHealthError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setHealthError(err instanceof Error ? err.message : "Failed to reach API.");
-        }
-      }
-
-      try {
-        const ev = await fetchEvaluation();
-        if (!cancelled) {
-          setEvalData(ev);
-          setEvalError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setEvalError(err instanceof Error ? err.message : "Failed to load evaluation.");
-        }
-      }
-    };
-
     void loadStatus();
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   return (
@@ -58,7 +45,13 @@ export default function App() {
       />
 
       <main className="main-content">
-        {activeTab === "analyzer" && <AnalyzerPage health={health} healthError={healthError} />}
+        {activeTab === "analyzer" && (
+          <AnalyzerPage
+            health={health}
+            healthError={healthError}
+            onRetryHealth={() => void loadStatus()}
+          />
+        )}
         {activeTab === "evaluation" && (
           <EvaluationPage health={health} evalData={evalData} evalError={evalError} />
         )}

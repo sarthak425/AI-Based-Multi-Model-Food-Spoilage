@@ -63,12 +63,16 @@ def test_dedup_and_grouped_split_prevents_leakage(tmp_path: Path) -> None:
 
     # Simulate longitudinal group sharing across consecutive samples
     manifest["group_id"] = [f"spec_{i // 2}" for i in range(len(manifest))]
+    manifest["phash_cluster_id"] = manifest["group_id"]
+    summary_path = tmp_path / "split_summary.json"
     splits = create_grouped_stratified_splits(
         manifest,
         split_ratios={"train": 0.70, "val": 0.15, "test": 0.15},
         seed=42,
+        summary_json=summary_path,
     )
     verify_no_leakage(splits, group_col="group_id")
+    assert summary_path.is_file()
 
     # Verify intentional leakage triggers DatasetIntegrityError
     broken = splits.copy()
@@ -76,4 +80,11 @@ def test_dedup_and_grouped_split_prevents_leakage(tmp_path: Path) -> None:
     broken.loc[broken["split"] == "test", "group_id"] = first_grp
     with pytest.raises(DatasetIntegrityError):
         verify_no_leakage(broken, group_col="group_id")
+
+    # Verify cross-split phash_cluster_id leakage also raises
+    broken_ph = splits.copy()
+    first_ph = broken_ph.loc[broken_ph["split"] == "train", "phash_cluster_id"].iloc[0]
+    broken_ph.loc[broken_ph["split"] == "test", "phash_cluster_id"] = first_ph
+    with pytest.raises(DatasetIntegrityError):
+        verify_no_leakage(broken_ph, group_col="group_id")
 

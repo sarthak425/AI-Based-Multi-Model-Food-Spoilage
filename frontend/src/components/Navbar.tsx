@@ -19,7 +19,8 @@ export function Navbar({ activeTab, onSelectTab, health, healthError }: NavbarPr
     dotClass = "off";
   } else if (health) {
     if (health.models_trained) {
-      statusText = `Trained Models (${health.device})`;
+      const calLabel = health.calibrated ? " · Calibrated" : "";
+      statusText = `Trained Models (${health.device}${calLabel})`;
       dotClass = "ok";
     } else if (health.models_loaded && health.model_mode === "untrained_demo") {
       statusText = `Untrained Demo (${health.device})`;
@@ -39,7 +40,7 @@ export function Navbar({ activeTab, onSelectTab, health, healthError }: NavbarPr
           </div>
           <div>
             <div className="brand-title">SpoilSense Ensemble</div>
-            <div className="brand-sub">Uncertainty-Aware Spoilage &amp; RSL Lab</div>
+            <div className="brand-sub">Software-Only RGB Spoilage &amp; Uncertainty Lab</div>
           </div>
         </div>
 
@@ -48,6 +49,7 @@ export function Navbar({ activeTab, onSelectTab, health, healthError }: NavbarPr
             type="button"
             className={`nav-tab ${activeTab === "analyzer" ? "active" : ""}`}
             onClick={() => onSelectTab("analyzer")}
+            aria-current={activeTab === "analyzer" ? "page" : undefined}
           >
             <Microscope size={16} />
             Analyzer
@@ -56,6 +58,7 @@ export function Navbar({ activeTab, onSelectTab, health, healthError }: NavbarPr
             type="button"
             className={`nav-tab ${activeTab === "evaluation" ? "active" : ""}`}
             onClick={() => onSelectTab("evaluation")}
+            aria-current={activeTab === "evaluation" ? "page" : undefined}
           >
             <BarChart3 size={16} />
             Evaluation &amp; Models
@@ -64,13 +67,14 @@ export function Navbar({ activeTab, onSelectTab, health, healthError }: NavbarPr
             type="button"
             className={`nav-tab ${activeTab === "credits" ? "active" : ""}`}
             onClick={() => onSelectTab("credits")}
+            aria-current={activeTab === "credits" ? "page" : undefined}
           >
             <Award size={16} />
             Credits
           </button>
         </nav>
 
-        <div className="status-pill" title={healthError ?? "Backend status"}>
+        <div className="status-pill" aria-live="polite" title={healthError ?? "Backend status"}>
           <span className={`status-dot ${dotClass}`} />
           <span>{statusText}</span>
         </div>

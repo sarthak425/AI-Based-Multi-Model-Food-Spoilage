@@ -1,0 +1,46 @@
+{
+  "generated_at_utc": "2026-12-10T06:35:57.248758+00:00",
+  "provenance": {
+    "dataset_name": "Fruit Quality Datasets (FruQ-DB)",
+    "doi": "10.5281/zenodo.7224690",
+    "source_url": "https://zenodo.org/records/7224690",
+    "license": "CC BY 4.0 (Creative Commons Attribution 4.0 International)",
+    "permitted_use": "Share and adapt for research/commercial purposes with attribution under CC BY 4.0.",
+    "zip_filename": "FruQ-DB.zip",
+    "zip_md5": "1a942c2d49dc302bacef155561e1f9a8",
+    "download_date_utc": "2026-12-10",
+    "native_classes": [
+      "Fresh",
+      "Mild",
+      "Rotten"
+    ],
+    "annotation_reconciliation": "Fresh -> Stage 0; Rotten -> Stage 3; Mild partitioned per visual cluster into early half (Stage 1: Consume Soon) and late half (Stage 2: Early Spoilage) via Fresh-to-Rotten visual progression ratio (or frame sequence index for Mild-only clusters)."
+  },
+  "total_valid_before_dedup": 5647,
+  "exact_duplicates_removed": 465,
+  "final_image_count": 5182,
+  "unique_specimen_clusters": 18,
+  "hamming_threshold": 6,
+  "corrupted_files_quarantined": 0,
+  "skipped_non_image_files": [
+    "Image521 - Shortcut.lnk"
+  ],
+  "raw_class_distribution": {
+    "Fresh": 1717,
+    "Mild": 1364,
+    "Rotten": 2101
+  },
+  "four_stage_distribution": {
+    "Fresh (80-100%)": 1717,
+    "Consume Soon (50-79%)": 679,
+    "Early Spoilage (20-49%)": 685,
+    "Spoiled (<20%)": 2101
+  },
+  "image_dimensions_top5": [
+    {
+      "width": 224,
+      "height": 224,
+      "count": 5182
+    }
+  ]
+}

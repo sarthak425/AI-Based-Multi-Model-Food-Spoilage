@@ -70,13 +70,18 @@ def test_e2e_synthetic_train_eval_and_predict(tmp_path: Path) -> None:
         ckpts[backbone_name] = res.best_checkpoint_path
         trained_models[backbone_name] = model
 
-    # Comparative evaluation on held-out test loader
+    # Comparative evaluation on held-out test loader (with calibration, robustness & Grad-CAM++)
+    test_df = splits[splits["split"] == "test"].reset_index(drop=True)
     report = evaluate_ensemble_on_loader(
         models=trained_models,
         loader=loaders["test"],
         cfg=cfg,
         output_dir=tmp_path / "eval",
         run_benchmarks=True,
+        val_loader=loaders["val"],
+        test_df=test_df,
+        run_robustness=True,
+        run_gradcam_examples=True,
     )
     assert set(report["systems"].keys()) == {
         "efficientnet_b0",
@@ -84,12 +89,22 @@ def test_e2e_synthetic_train_eval_and_predict(tmp_path: Path) -> None:
         "densenet121",
         "equal_weight_ensemble",
         "dynamic_entropy_ensemble",
+        "calibrated_dynamic_ensemble",
+        "calibrated_clipped_ensemble",
     }
     assert (tmp_path / "eval" / "evaluation_report.json").is_file()
+    assert (tmp_path / "eval" / "evaluation_summary.csv").is_file()
+    assert (tmp_path / "eval" / "per_class_metrics.csv").is_file()
+    assert (tmp_path / "eval" / "disagreement_report.json").is_file()
+    assert (tmp_path / "eval" / "reliability_diagrams.png").is_file()
 
-    # Batch inference from saved checkpoints with Grad-CAM++ + RSL
+    # Batch inference from saved checkpoints (with and without manual temperature)
     predictor = FoodSpoilagePredictor.from_checkpoints(ckpts, cfg=cfg)
-    test_images = splits[splits["split"] == "test"]["image_path"].tolist()[:2]
+    test_images = test_df["image_path"].tolist()[:2]
+
+    preds_no_temp, _ = predictor.predict_batch(test_images, t_amb_celsius=None, explain=False)
+    assert all(p.rsl_hours is None for p in preds_no_temp)
+
     preds, aligned_rgbs = predictor.predict_batch(test_images, t_amb_celsius=[4.0, 20.0], explain=True)
     assert len(preds) == 2
     for p in preds:
@@ -98,7 +113,8 @@ def test_e2e_synthetic_train_eval_and_predict(tmp_path: Path) -> None:
         assert abs(sum(p.dynamic_weights.values()) - 1.0) < 1e-5
         assert set(p.gradcam_heatmaps.keys()) == set(cfg.models.backbones)
         assert p.ensemble_heatmap is not None
-        assert p.rsl_hours >= 0.0
+        assert p.rsl_hours is not None and p.rsl_hours >= 0.0
+        assert p.rsl_validation_status == "heuristic_unvalidated"
 
     panel_path = save_explanation_panel(aligned_rgbs[0], preds[0], tmp_path / "panel.png")
     assert panel_path.is_file()

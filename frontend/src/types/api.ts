@@ -1,6 +1,12 @@
-export interface CheckpointStatus {
-  path: string;
-  exists: boolean;
+export interface CheckpointAvailability {
+  available: boolean;
+}
+
+export interface ClassMeta {
+  index: number;
+  name: string;
+  freshness_band_percent: [number, number];
+  visual_rubric: string;
 }
 
 export interface BackboneSpec {
@@ -12,13 +18,16 @@ export interface BackboneSpec {
 
 export interface HealthResponse {
   status: string;
+  scope: string;
   models_loaded: boolean;
   models_trained: boolean;
+  calibrated: boolean;
   model_mode: "trained_checkpoints" | "untrained_demo" | "not_loaded";
   device: string;
-  checkpoints: Record<string, CheckpointStatus>;
+  classes: ClassMeta[];
+  checkpoints: Record<string, CheckpointAvailability>;
   backbones: BackboneSpec[];
-  environment: Record<string, unknown>;
+  rsl_validation_status: "heuristic_unvalidated" | "empirically_validated";
 }
 
 export interface RSLCurvePoint {
@@ -37,11 +46,20 @@ export interface PredictionResponse {
   individual_probabilities: Record<string, Record<string, number>>;
   individual_predicted_stages: Record<string, number>;
   entropies_bits: Record<string, number>;
+  fused_entropy_bits: number;
+  top_confidence: number;
+  review_required: boolean;
+  review_reason: string;
   dynamic_weights: Record<string, number>;
+  calibrated: boolean;
+  temperatures: Record<string, number>;
   p_spoil: number;
-  t_amb_celsius: number;
-  rsl_hours: number;
+  t_amb_celsius: number | null;
+  rsl_hours: number | null;
+  rsl_validation_status: string;
+  rsl_disclosure: string | null;
   rsl_warnings: string[];
+  gradcam_status: "ok" | "skipped" | "failed";
   safety_disclaimer: string;
   rsl_curve: RSLCurvePoint[];
   visualizations: {
@@ -58,6 +76,8 @@ export interface RSLSimulateResponse {
   t_amb_celsius: number;
   temperature_factor: number;
   rsl_hours: number;
+  validation_status: string;
+  assumptions: Record<string, unknown>;
   warnings: string[];
   rsl_curve: RSLCurvePoint[];
 }
@@ -85,9 +105,10 @@ export interface SystemEvalMetrics {
 
 export interface EvaluationResponse {
   available: boolean;
-  report_path: string;
   message: string | null;
   report: {
+    dataset_provenance?: Record<string, unknown>;
+    reproducibility?: Record<string, unknown>;
     environment: Record<string, unknown>;
     systems: Record<string, SystemEvalMetrics>;
     uncertainty_diagnostics: {
@@ -97,6 +118,50 @@ export interface EvaluationResponse {
       mean_entropy_per_model: Record<string, number>;
       mean_dynamic_weight_per_model: Record<string, number>;
     };
+    calibration_analysis?: {
+      temperatures: Record<string, number>;
+      fusion_comparison: Record<
+        string,
+        {
+          accuracy: number;
+          ece: number;
+          brier_score: number;
+          nll: number;
+          entropy_accuracy?: {
+            spearman_entropy_vs_correctness: number | null;
+            mean_entropy_correct: number | null;
+            mean_entropy_incorrect: number | null;
+          };
+        }
+      >;
+      validation_abstention_curve?: Array<{
+        entropy_threshold_bits: number;
+        coverage: number;
+        accepted_count: number;
+        selective_accuracy: number;
+      }>;
+    };
+    robustness?: Record<
+      string,
+      {
+        num_samples: number;
+        dynamic_ensemble_accuracy: number;
+        dynamic_ensemble_macro_f1: number;
+        equal_ensemble_accuracy: number;
+        mean_fused_entropy_bits: number;
+        manual_review_rate: number;
+      }
+    >;
+    ood_uncertainty?: {
+      num_ood_probes: number;
+      probe_note: string;
+      mean_fused_entropy_bits: number;
+      mean_top_confidence: number;
+      manual_review_rejection_rate: number;
+    };
+    per_category?: Record<string, { count: number; accuracy: number; macro_f1: number }>;
+    benchmarks_batch1_cpu?: Record<string, unknown>;
+    benchmarks_batch1_gpu?: Record<string, unknown>;
     benchmarks_batch1?: {
       device: string;
       batch_size: number;

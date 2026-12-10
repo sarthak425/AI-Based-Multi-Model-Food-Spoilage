@@ -33,6 +33,7 @@ def main() -> None:
         hamming_threshold=cfg.data.phash_hamming_threshold,
         drop_exact_duplicates=True,
         output_csv=manifest_out,
+        metadata_out=cfg.data.dataset_metadata_path,
     )
     logger.info(
         "Indexed %d unique images across %d groups.",
@@ -45,6 +46,7 @@ def main() -> None:
         split_ratios=cfg.data.split_ratios,
         seed=cfg.project.seed,
         output_csv=splits_out,
+        summary_json=cfg.data.split_summary_path,
     )
 
     for split_name in ("train", "val", "test"):
@@ -55,4 +57,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

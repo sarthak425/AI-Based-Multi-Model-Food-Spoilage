@@ -1,31 +1,49 @@
-# Architecture & Research Traceability Log
+# Software-Only Architecture & Research Traceability Log
 
-This document maps every mathematical, architectural, and methodological requirement to its exact Python implementation, distinguishes explicit specifications from documented defaults, and separates verified software behavior from unexecuted empirical experiments.
+> **Scope Boundary:** This project is **100% software-only** (`RGB` webcam capture or image upload + optional manual ambient temperature entry). It includes **no hardware sensors, ESP32, Raspberry Pi, IoT devices, or physical actuators**.
 
 ---
 
-## 1. Research-to-Code Traceability Matrix
+## 1. Software-Only System Architecture
 
-| Research Component | Specification | Implementation Location | Notes / Safeguards |
+```text
+[Webcam Capture or File Upload] (224x224 RGB, ImageNet Norm)
+        │
+        ├──► EfficientNetB0 (Dropout 0.35 → 4-stage logits)
+        ├──► MobileNetV2    (Dropout 0.35 → 4-stage logits)
+        └──► DenseNet121    (Dropout 0.35 → 4-stage logits)
+                 │
+                 ▼
+     Validation Temperature Scaling (T_i, optional / fitted on val)
+                 │
+                 ▼
+     Softmax Probabilities P_i & Base-2 Shannon Entropy H(P_i)
+                 │
+                 ▼
+     Dynamic Weighting (W_i ∝ 1 / (H(P_i) + 1e-6)) & Clipped Alternative
+                 │
+                 ▼
+     Fused Distribution P_fused → Stage 0..3 + Uncertainty / Manual Review Flag
+                 │
+       ┌─────────┴─────────────────────────────┐
+       ▼                                       ▼
+Grad-CAM++ Attribution               [Optional Manual T_amb (°C)]
+(7x7 non-inplace maps + W_i overlay)   Heuristic Q10 RSL Estimate (Hours)
+```
+
+---
+
+## 2. Research-to-Code Traceability Matrix
+
+| Research Component | Specification | Implementation Location | Safeguards & Design Notes |
 |---|---|---|---|
-| **EfficientNetB0** | Pretrained CNN, 4-class logits, `dropout=0.35` | `src/food_spoilage/models/backbones.py` (`SpoilageBackbone`) | `EfficientNet_B0_Weights.IMAGENET1K_V1`; `features[-1]` set `inplace=False` for Grad-CAM++ hook safety; `4,012,672` params. |
-| **MobileNetV2** | Pretrained CNN, 4-class logits, `dropout=0.35` | `src/food_spoilage/models/backbones.py` (`SpoilageBackbone`) | `MobileNet_V2_Weights.IMAGENET1K_V1`; `features[-1]` set `inplace=False`; `2,228,996` params. |
-| **DenseNet121** | Pretrained CNN, 4-class logits, `dropout=0.35` | `src/food_spoilage/models/backbones.py` (`SpoilageBackbone`) | `DenseNet121_Weights.IMAGENET1K_V1`; explicit non-inplace `nn.ReLU(inplace=False)` post-`norm5` replaces `F.relu(..., inplace=True)` so Grad-CAM++ hooks succeed; `6,957,956` params. |
-| **Softmax & Shannon Entropy** | $H(P_i) = -\sum_k p_{ik} \log_2(p_{ik})$ | `src/food_spoilage/math_utils/information_theory.py` | Executed in `float32` via `torch.xlogy(p, p) / ln(2)` so $0 \log_2 0 = 0$ cleanly. |
-| **Inverse-Entropy Weighting** | $W_i = \frac{1 / (H(P_i) + \varepsilon)}{\sum_j 1 / (H(P_j) + \varepsilon)}$, $\varepsilon = 10^{-6}$ | `src/food_spoilage/math_utils/information_theory.py` | Executed in `float32` to prevent `float16` overflow when $1/\varepsilon = 10^6$. |
-| **Dynamic Probability Fusion** | $P_{\text{fused}} = \sum_i W_i P_i$, $S_{\text{pred}} = \arg\max P_{\text{fused}}$ | `src/food_spoilage/ensemble/fusion.py` (`UncertaintyAwareEnsemble`) | Also computes equal-weight baseline $P_{\text{equal}} = \frac{1}{3}\sum_i P_i$. |
-| **Four-Stage Labeling** | Stages 0–3 (`80–100%`, `50–79%`, `20–49%`, `<20%`) | `src/food_spoilage/datasets/labeling.py` | Uses continuous half-open intervals `[80,100], [50,80), [20,50), [0,20)` to prevent integer-rounding gaps. |
-| **Grad-CAM++ Explainability** | Individual backbones + ensemble relationship | `src/food_spoilage/explainability/gradcam_pp.py` | Cancels $\exp(S^c)$ analytically for overflow immunity; computes per-backbone CAM targeting ensemble $S_{\text{pred}}$ plus composite $L_{\text{ens}} = \mathrm{normalize}(\sum_i W_i \hat{L}_i)$. |
-| **Remaining Shelf-Life (RSL)** | $\mathrm{RSL} = \mathrm{RSL}_{\text{base}}(S_{\text{pred}})(1 - p_{\text{spoil}})Q_{10}^{(4 - T_{\text{amb}})/10}$ | `src/food_spoilage/shelf_life/rsl.py` | Exact formula preserved; surfaces runtime warnings for $T_{\text{amb}} < 0^\circ\text{C}$, $T_{\text{amb}} > 50^\circ\text{C}$, or $\mathrm{RSL} > \mathrm{RSL}_{\text{base}}$. |
-| **Training Hyperparameters** | `AdamW(lr=1e-4, wd=1e-2)`, `CosineAnnealingLR(T_max=50, eta_min=1e-6)`, `batch=32`, `epochs=60`, CCE | `src/food_spoilage/training/trainer.py` | Preserves `T_max=50` vs `epochs=60` faithfully (logs warning for epoch 51–60 LR rebound); supports gradient accumulation via `micro_batch_size`. |
-| **Grouped 70/15/15 Splitting** | Prevent longitudinal & duplicate leakage | `src/food_spoilage/datasets/ingestion.py`, `splitting.py` | SHA-256 + dHash clustering + atomic group assignment + automated zero-leakage assertion (`verify_no_leakage`). |
-
----
-
-## 2. Verification Status Boundary
-
-1. **Specified in Research Prompt:** Model choices, equations, 4-stage classes, `70/15/15` split, and training hyperparameters.
-2. **Accomplished & Verified in Codebase:** Complete modular PyTorch implementation, verified mathematically on analytical hand-calculated cases and synthetic end-to-end tests via `pytest`.
-3. **Pending Real Dataset Execution:** No real dataset is bundled in the repository and no real models have been trained yet. Accuracy, Macro-F1, ROC-AUC, ECE, confusion matrices, and actual RSL error metrics must be generated by training and evaluating on a curated food spoilage dataset.
-4. **Remaining Future Scope:** Empirical microbiological calibration of $Q_{10}$ and $\mathrm{RSL}_{\text{base}}$ per food commodity; epistemic uncertainty estimation (e.g., MC Dropout / evidential heads) to mitigate overconfident wrong-model dominance under $\varepsilon = 10^{-6}$; multi-modal VOC/temperature sensor fusion.
-
+| **Canonical Stage Order** | Stages 0–3 (`Fresh`, `Consume Soon`, `Early Spoilage`, `Spoiled`) | `src/food_spoilage/constants.py` | Shared identically across datasets, config, checkpoints, FastAPI `/api/health`, and React UI. |
+| **CNN Backbones** | `EfficientNetB0`, `MobileNetV2`, `DenseNet121` (`dropout=0.35`, 4 logits) | `src/food_spoilage/models/backbones.py`, `registry.py` | Non-inplace target feature activations (`SiLU`/`ReLU6`/`post_features_relu`) for safe Grad-CAM++ backward hooks; class names verified at checkpoint load. |
+| **Entropy & Fusion Math** | $H(P_i) = -\sum p_{ik}\log_2 p_{ik}$, $W_i \propto 1/(H(P_i)+10^{-6})$ | `src/food_spoilage/math_utils/information_theory.py`, `ensemble/fusion.py` | Strict `float32` arithmetic (`torch.xlogy`); prevents `float16` overflow on $1/\varepsilon = 10^6$. |
+| **Calibration & Review Flag** | Validation temperature scaling, clipped weights, abstention threshold | `src/food_spoilage/ensemble/calibration.py` | Fits $T_i$ via L-BFGS on validation NLL; measures ECE/Brier/NLL before & after; compares clipped weighting (`H_min=0.05`); flags high-entropy inputs for manual review. |
+| **Robustness & OOD** | Perturbation stress tests & non-food OOD probes | `src/food_spoilage/evaluation/robustness.py` | Evaluates lighting, Gaussian blur, 25% occlusion, rotation, scale crop, and synthetic OOD entropy rejection. |
+| **Grad-CAM++ & Faithfulness** | Per-backbone + $W_i$-weighted ensemble maps + Deletion/Insertion AUC | `src/food_spoilage/explainability/gradcam_pp.py`, `faithfulness.py` | Explicit limitation disclosure: explanatory maps only, distinct from lesion segmentation IoU or pathogen detection. |
+| **Heuristic RSL** | $\mathrm{RSL} = \mathrm{RSL}_{\text{base}}(S_{\text{pred}})(1-p_{\text{spoil}})2.1^{(4-T_{\text{amb}})/10}$ | `src/food_spoilage/shelf_life/rsl.py` | Optional manual `T_amb`; labeled `heuristic_unvalidated` unless validated against observed quality-endpoint hours via `evaluate_rsl_predictions`. |
+| **Training Schedule** | `AdamW(lr=1e-4, wd=1e-2)`, `CosineAnnealingLR(T_max=50, epochs=50)` | `configs/default.yaml`, `training/trainer.py` | Consistent single-cycle cosine schedule (`epochs == t_max == 50`); saves Git commit, package versions, and split hash. |
+| **Dataset Curation** | `FruQ-DB` (`DOI: 10.5281/zenodo.7224690`, `CC BY 4.0`) | `scripts/curate_fruq_db.py`, `docs/annotation_protocol.md` | Quarantined `.lnk` non-image, dropped 465 SHA-256 duplicates, grouped `5,182` images into `18` `dHash<=6` clusters with zero cross-split leakage. |
+| **Software-Only UI & API** | Webcam capture, image upload, optional `T_amb`, Credits | `src/food_spoilage/api/server.py`, `frontend/` | Strips local paths/raw exceptions; supports standalone classification without `T_amb`; camera error fallback to upload. |
