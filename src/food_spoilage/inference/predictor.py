@@ -36,6 +36,7 @@ from food_spoilage.shelf_life.rsl import (
 from food_spoilage.utils.device import resolve_device
 from food_spoilage.utils.logging import get_logger
 from food_spoilage.utils.plotting import configure_matplotlib
+from food_spoilage.validation.food_gate import FoodImageValidator, FoodValidationOutcome
 
 configure_matplotlib()
 import matplotlib.pyplot as plt  # noqa: E402
@@ -52,32 +53,32 @@ CONFIDENCE_INTERPRETATION_NOTE = (
 
 @dataclass
 class SamplePrediction:
-    """Complete prediction payload for a single food image."""
+    """Complete prediction payload for a single food image (or food-gate rejection)."""
 
-    predicted_stage: int
-    predicted_label: str
+    predicted_stage: int | None
+    predicted_label: str | None
     fused_probabilities: dict[str, float]
     individual_probabilities: dict[str, dict[str, float]]
     individual_predicted_stages: dict[str, int]
     entropies_bits: dict[str, float]
-    fused_entropy_bits: float
-    top_confidence: float
+    fused_entropy_bits: float | None
+    top_confidence: float | None
     review_required: bool
     review_reason: str
     dynamic_weights: dict[str, float]
     calibrated: bool
     temperatures: dict[str, float]
-    p_spoil: float
+    p_spoil: float | None
     t_amb_celsius: float | None
     rsl_hours: float | None
     rsl_validation_status: str
     rsl_warnings: list[str]
     rsl_days: float | None = None
     rsl_assumptions: dict[str, Any] | None = None
-    normalized_uncertainty: float = 0.0
+    normalized_uncertainty: float | None = 0.0
     equal_weight_probabilities: dict[str, float] = field(default_factory=dict)
-    equal_weight_predicted_stage: int = 0
-    equal_weight_predicted_label: str = ""
+    equal_weight_predicted_stage: int | None = 0
+    equal_weight_predicted_label: str | None = ""
     ensemble_disagreement: bool = False
     equal_vs_dynamic_agree: bool = True
     model_outputs: list[dict[str, Any]] = field(default_factory=list)
@@ -90,6 +91,9 @@ class SamplePrediction:
     ensemble_heatmap: np.ndarray | None = None
     ensemble_overlay: np.ndarray | None = None
     ensemble_raw_heatmap_rgb: np.ndarray | None = None
+    food_accepted: bool = True
+    validation_status: str = "accepted"
+    food_validation: dict[str, Any] | None = None
     safety_disclaimer: str = FOOD_SAFETY_DISCLAIMER
     confidence_note: str = CONFIDENCE_INTERPRETATION_NOTE
 
@@ -97,28 +101,18 @@ class SamplePrediction:
         """Convert non-array fields to a JSON-serializable summary dictionary."""
         eq_top_conf = max(self.equal_weight_probabilities.values()) if self.equal_weight_probabilities else 0.0
         unique_stages = sorted(set(self.individual_predicted_stages.values()))
-        return {
-            "predicted_stage": self.predicted_stage,
-            "predicted_label": self.predicted_label,
-            "fused_probabilities": self.fused_probabilities,
-            "individual_probabilities": self.individual_probabilities,
-            "individual_predicted_stages": self.individual_predicted_stages,
-            "model_outputs": self.model_outputs,
-            "entropies_bits": self.entropies_bits,
-            "fused_entropy_bits": self.fused_entropy_bits,
-            "normalized_uncertainty": self.normalized_uncertainty,
-            "top_confidence": self.top_confidence,
-            "confidence_note": self.confidence_note,
-            "review_required": self.review_required,
-            "review_reason": self.review_reason,
-            "dynamic_weights": self.dynamic_weights,
-            "equal_weight_prediction": {
+        eq_block = (
+            {
                 "predicted_stage": self.equal_weight_predicted_stage,
                 "predicted_label": self.equal_weight_predicted_label,
                 "probabilities": self.equal_weight_probabilities,
                 "top_confidence": eq_top_conf,
-            },
-            "ensemble_comparison": {
+            }
+            if self.food_accepted
+            else None
+        )
+        ens_cmp = (
+            {
                 "methods_agree": self.equal_vs_dynamic_agree,
                 "dynamic_stage": self.predicted_stage,
                 "equal_weight_stage": self.equal_weight_predicted_stage,
@@ -129,7 +123,34 @@ class SamplePrediction:
                     if not self.ensemble_disagreement
                     else f"Backbone disagreement across stages {unique_stages}"
                 ),
-            },
+            }
+            if self.food_accepted
+            else None
+        )
+        return {
+            "food_accepted": self.food_accepted,
+            "validation_status": self.validation_status,
+            "food_validation": self.food_validation,
+            "predicted_stage": self.predicted_stage,
+            "predicted_label": self.predicted_label,
+            "fused_probabilities": self.fused_probabilities,
+            "individual_probabilities": self.individual_probabilities,
+            "individual_predicted_stages": self.individual_predicted_stages,
+            "model_outputs": self.model_outputs,
+            "entropies_bits": self.entropies_bits,
+            "fused_entropy_bits": self.fused_entropy_bits,
+            "normalized_uncertainty": self.normalized_uncertainty,
+            "top_confidence": self.top_confidence,
+            "confidence_note": (
+                self.confidence_note
+                if self.food_accepted
+                else "Freshness models were NOT executed because the image did not pass the food validation gate."
+            ),
+            "review_required": self.review_required,
+            "review_reason": self.review_reason,
+            "dynamic_weights": self.dynamic_weights,
+            "equal_weight_prediction": eq_block,
+            "ensemble_comparison": ens_cmp,
             "calibrated": self.calibrated,
             "temperatures": self.temperatures,
             "p_spoil": self.p_spoil,
@@ -137,7 +158,7 @@ class SamplePrediction:
             "rsl_hours": self.rsl_hours,
             "rsl_days": self.rsl_days,
             "rsl_validation_status": self.rsl_validation_status,
-            "rsl_disclosure": RSL_HEURISTIC_DISCLOSURE if self.rsl_hours is not None else None,
+            "rsl_disclosure": RSL_HEURISTIC_DISCLOSURE if (self.food_accepted and self.rsl_hours is not None) else None,
             "rsl_assumptions": self.rsl_assumptions,
             "rsl_warnings": self.rsl_warnings,
             "gradcam_status": self.gradcam_status,
@@ -148,12 +169,66 @@ class SamplePrediction:
         }
 
 
+def _build_rejected_prediction(
+    outcome: FoodValidationOutcome,
+    calibrated: bool,
+    temperatures: dict[str, float],
+    validation_status_cfg: str,
+) -> SamplePrediction:
+    """Create a safe non-spoilage response when the food gate rejects or flags an image uncertain."""
+    return SamplePrediction(
+        predicted_stage=None,
+        predicted_label=None,
+        fused_probabilities={},
+        individual_probabilities={},
+        individual_predicted_stages={},
+        entropies_bits={},
+        fused_entropy_bits=None,
+        normalized_uncertainty=None,
+        top_confidence=None,
+        review_required=(outcome.validation_status == "uncertain"),
+        review_reason=outcome.reason,
+        dynamic_weights={},
+        equal_weight_probabilities={},
+        equal_weight_predicted_stage=None,
+        equal_weight_predicted_label=None,
+        ensemble_disagreement=False,
+        equal_vs_dynamic_agree=False,
+        model_outputs=[],
+        calibrated=calibrated,
+        temperatures=dict(temperatures),
+        p_spoil=None,
+        t_amb_celsius=None,
+        rsl_hours=None,
+        rsl_days=None,
+        rsl_assumptions=None,
+        rsl_validation_status=validation_status_cfg,
+        rsl_warnings=[],
+        gradcam_status="skipped_food_gate",
+        food_accepted=False,
+        validation_status=outcome.validation_status,
+        food_validation=outcome.to_dict(),
+    )
+
+
 def save_explanation_panel(
     aligned_rgb: np.ndarray,
     prediction: SamplePrediction,
     save_path: str | Path,
 ) -> Path:
     """Render a side-by-side panel of the input image, per-backbone Grad-CAM++, and ensemble overlay."""
+    if not prediction.food_accepted:
+        fig, ax = plt.subplots(1, 1, figsize=(5.2, 4.5))
+        ax.imshow(aligned_rgb)
+        ax.set_title(f"{prediction.validation_status.upper()}: Not Graded\n{prediction.food_validation['user_message'] if prediction.food_validation else ''}")
+        ax.axis("off")
+        fig.tight_layout()
+        out = Path(save_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, dpi=150)
+        plt.close(fig)
+        return out
+
     cols = 2 + len(prediction.gradcam_overlays)
     fig, axes = plt.subplots(1, cols, figsize=(4 * cols, 4.2))
 
@@ -198,6 +273,7 @@ class FoodSpoilagePredictor:
         models: Mapping[str, nn.Module],
         cfg: AppConfig | None = None,
         temperatures: Mapping[str, float] | None = None,
+        food_validator: FoodImageValidator | None = None,
     ) -> None:
         self.cfg = cfg or AppConfig()
         self.device = resolve_device(self.cfg.project.device)
@@ -215,6 +291,7 @@ class FoodSpoilagePredictor:
             else {name: 1.0 for name in self.cfg.models.backbones}
         )
         self.calibrated = temperatures is not None
+        self.food_validator = food_validator
 
     @classmethod
     def from_checkpoints(
@@ -222,8 +299,9 @@ class FoodSpoilagePredictor:
         checkpoint_paths: Mapping[str, str | Path],
         cfg: AppConfig | None = None,
         temperatures: Mapping[str, float] | None = None,
+        food_validator_path: str | Path | None = None,
     ) -> "FoodSpoilagePredictor":
-        """Load trained backbones from serialized state dictionaries and verify canonical classes."""
+        """Load trained backbones (and optional Food Gate validator) from checkpoints."""
         app_cfg = cfg or AppConfig()
         device = resolve_device(app_cfg.project.device)
         models: dict[str, nn.Module] = {}
@@ -242,7 +320,23 @@ class FoodSpoilagePredictor:
                 has_ckpt_temps = True
 
         resolved_temps = temperatures or (loaded_temps if has_ckpt_temps else None)
-        return cls(models=models, cfg=app_cfg, temperatures=resolved_temps)
+
+        food_validator: FoodImageValidator | None = None
+        if app_cfg.food_validation.enabled:
+            candidate_path = Path(food_validator_path or app_cfg.food_validation.checkpoint_path)
+            if food_validator_path is not None or candidate_path.is_file():
+                food_validator = FoodImageValidator.from_checkpoint(
+                    candidate_path,
+                    cfg=app_cfg.food_validation,
+                    device=device,
+                )
+
+        return cls(
+            models=models,
+            cfg=app_cfg,
+            temperatures=resolved_temps,
+            food_validator=food_validator,
+        )
 
     def predict_batch(
         self,
@@ -254,18 +348,50 @@ class FoodSpoilagePredictor:
         faithfulness_steps: int = 6,
         mc_samples: int = 0,
         food_category: str | None = None,
+        bypass_food_gate: bool = False,
     ) -> tuple[list[SamplePrediction], list[np.ndarray]]:
-        """Run full multi-model inference on a batch of images.
+        """Run full validation + ensemble inference on a batch of images.
 
-        If `t_amb_celsius` is None (and config default is None), performs visual classification
-        and explainability without computing a heuristic shelf-life estimate.
+        Enforces the Food vs Non-Food + OOD Gate before executing the 3-CNN freshness
+        ensemble whenever `food_validator` is active and `bypass_food_gate` is False.
         """
-        tensor, aligned_pils = preprocess_batch(
+        full_tensor, aligned_pils = preprocess_batch(
             sources, cfg=self.cfg.data, bgr_ndarray=bgr_ndarray
         )
-        tensor = tensor.to(self.device)
+        full_tensor = full_tensor.to(self.device)
         aligned_rgbs = [np.asarray(im, dtype=np.uint8) for im in aligned_pils]
-        batch_size = len(sources)
+        total_batch = len(sources)
+
+        gate_outcomes: list[FoodValidationOutcome | None] = [None] * total_batch
+        if self.food_validator is not None and not bypass_food_gate:
+            gate_outcomes = list(self.food_validator.evaluate_batch(full_tensor))
+            accepted_indices = [
+                i for i, o in enumerate(gate_outcomes) if o is not None and o.accepted
+            ]
+        else:
+            accepted_indices = list(range(total_batch))
+
+        if not accepted_indices:
+            rejected_only: list[SamplePrediction] = []
+            for o in gate_outcomes:
+                assert o is not None
+                rejected_only.append(
+                    _build_rejected_prediction(
+                        o,
+                        calibrated=self.calibrated,
+                        temperatures=self.temperatures,
+                        validation_status_cfg=self.cfg.shelf_life.validation_status,
+                    )
+                )
+            self.logger.info(
+                "Food gate rejected/held all %d image(s); 3-CNN freshness ensemble skipped.",
+                total_batch,
+            )
+            return rejected_only, aligned_rgbs
+
+        tensor = full_tensor[accepted_indices]
+        accepted_rgbs = [aligned_rgbs[i] for i in accepted_indices]
+        batch_size = len(accepted_indices)
 
         with torch.no_grad():
             raw_logits = {
@@ -333,13 +459,13 @@ class FoodSpoilagePredictor:
                 temp_tensor: float | torch.Tensor = float(resolved_t)
                 temp_list = [float(resolved_t)] * batch_size
             else:
-                temp_vals = [float(v) for v in resolved_t]
-                if len(temp_vals) != batch_size:
+                all_temp_vals = [float(v) for v in resolved_t]
+                if len(all_temp_vals) != total_batch:
                     raise InvalidInputError(
-                        f"Expected {batch_size} temperature values, got {len(temp_vals)}."
+                        f"Expected {total_batch} temperature values, got {len(all_temp_vals)}."
                     )
-                temp_tensor = torch.tensor(temp_vals, dtype=torch.float32, device=self.device)
-                temp_list = temp_vals
+                temp_list = [all_temp_vals[i] for i in accepted_indices]
+                temp_tensor = torch.tensor(temp_list, dtype=torch.float32, device=self.device)
 
             rsl_h, p_spoil, temp_factors, warnings_list = estimate_rsl_batch(
                 fused_probs=ens_pred.fused_probs,
@@ -364,7 +490,7 @@ class FoodSpoilagePredictor:
                     input_tensor=tensor,
                     ensemble_weights=ens_pred.weights,
                     ensemble_predicted_stages=ens_pred.predicted_stages,
-                    rgb_images=aligned_rgbs,
+                    rgb_images=accepted_rgbs,
                     target_mode=self.cfg.explainability.target_mode,
                     eps=self.cfg.explainability.eps,
                     alpha=self.cfg.explainability.overlay_alpha,
@@ -378,8 +504,28 @@ class FoodSpoilagePredictor:
 
         class_names = self.cfg.data.class_names or STAGE_NAMES
         num_models = max(len(ens_pred.model_names), 1)
-        predictions: list[SamplePrediction] = []
+        predictions_accepted: list[SamplePrediction] = []
         for idx in range(batch_size):
+            orig_idx = accepted_indices[idx]
+            g_out = gate_outcomes[orig_idx]
+            fv_dict = (
+                g_out.to_dict()
+                if g_out is not None
+                else {
+                    "validation_status": "not_loaded",
+                    "accepted": True,
+                    "predicted_category": "food",
+                    "food_probability": None,
+                    "non_food_probability": None,
+                    "entropy_bits": None,
+                    "free_energy": None,
+                    "ood_distance": None,
+                    "is_ood": False,
+                    "user_message": "Food validation gate checkpoint not configured.",
+                    "reason": "Direct 3-CNN inference (food gate disabled or checkpoint absent).",
+                    "thresholds": {},
+                }
+            )
             stage_idx = int(ens_pred.predicted_stages[idx].item())
             equal_stage_idx = int(ens_pred.equal_predicted_stages[idx].item())
             fused_row = ens_pred.fused_probs[idx].cpu().tolist()
@@ -522,17 +668,41 @@ class FoodSpoilagePredictor:
                     else None
                 ),
                 faithfulness_metrics=faith_res,
+                food_accepted=True,
+                validation_status=(g_out.validation_status if g_out is not None else "not_loaded"),
+                food_validation=fv_dict,
             )
-            predictions.append(pred_obj)
+            predictions_accepted.append(pred_obj)
+
+        # Reassemble full batch order so accepted and rejected/uncertain items stay aligned
+        final_predictions: list[SamplePrediction] = []
+        acc_cursor = 0
+        acc_set = set(accepted_indices)
+        for orig_idx in range(total_batch):
+            if orig_idx in acc_set:
+                final_predictions.append(predictions_accepted[acc_cursor])
+                acc_cursor += 1
+            else:
+                o = gate_outcomes[orig_idx]
+                assert o is not None
+                final_predictions.append(
+                    _build_rejected_prediction(
+                        o,
+                        calibrated=self.calibrated,
+                        temperatures=self.temperatures,
+                        validation_status_cfg=self.cfg.shelf_life.validation_status,
+                    )
+                )
 
         self.logger.info(
-            "Inference completed for %d image(s) | calibrated=%s | explain=%s (%s)",
+            "Inference completed for %d/%d accepted image(s) | calibrated=%s | explain=%s (%s)",
             batch_size,
+            total_batch,
             self.calibrated,
             explain,
             gradcam_status,
         )
-        return predictions, aligned_rgbs
+        return final_predictions, aligned_rgbs
 
     def predict(
         self,

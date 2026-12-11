@@ -74,6 +74,18 @@ def main() -> None:
         )
         logger.info("Saved Grad-CAM++ panel to %s", panel_out)
 
+    if not pred.food_accepted:
+        fv = pred.food_validation or {}
+        logger.warning(
+            "Image %s (%s): %s | Reason: %s | Summary=%s",
+            str(pred.validation_status).upper(),
+            fv.get("predicted_category"),
+            fv.get("user_message"),
+            fv.get("reason"),
+            json_out,
+        )
+        return
+
     rsl_msg = (
         f"RSL~={pred.rsl_hours:.2f} h @ {pred.t_amb_celsius:.1f}°C ({pred.rsl_validation_status})"
         if pred.rsl_hours is not None and pred.t_amb_celsius is not None

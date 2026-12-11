@@ -5,6 +5,7 @@ import type {
   DatasetStatsResponse,
   EvaluationResponse,
   FoodRSLProfile,
+  FoodValidatorEvalResponse,
   HealthResponse,
   LocalizationEvalResponse,
   PredictionResponse,
@@ -126,6 +127,14 @@ export async function fetchExternalEvaluation(): Promise<EvaluationResponse> {
     throw new Error(await parseError(res));
   }
   return (await res.json()) as EvaluationResponse;
+}
+
+export async function fetchFoodValidatorEvaluation(): Promise<FoodValidatorEvalResponse> {
+  const res = await fetch(`${API_BASE}/api/evaluation/food-validator`);
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as FoodValidatorEvalResponse;
 }
 
 export async function evaluateLocalizationBoxes(

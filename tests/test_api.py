@@ -82,6 +82,7 @@ def test_api_blocks_predict_without_checkpoints_and_hides_paths(tmp_path: Path) 
         "/api/rsl/train-regressor",
         "/api/evaluation",
         "/api/evaluation/external",
+        "/api/evaluation/food-validator",
         "/api/dataset-stats",
         "/api/review-queue",
         "/api/review-queue/image/{image_id}",
@@ -117,6 +118,7 @@ def test_api_validation_optional_temp_and_untrained_demo(tmp_path: Path) -> None
     cfg.project.device = "cpu"
     cfg.project.output_dir = str(tmp_path / "outputs")
     cfg.data.splits_path = str(tmp_path / "manifests" / "splits.csv")
+    cfg.food_validation.enabled = False  # Synthetic green squares isolate raw API schema checks
     app = create_app(cfg=cfg, allow_untrained_demo=True)
     routes = _route_map(app)
 
@@ -214,6 +216,7 @@ def test_api_loads_checkpoints_and_calibration_and_evaluation(tmp_path: Path) ->
     cfg.project.device = "cpu"
     cfg.project.output_dir = str(tmp_path / "outputs")
     cfg.data.splits_path = str(tmp_path / "manifests" / "splits.csv")
+    cfg.food_validation.enabled = False  # Synthetic green squares isolate checkpoint loading checks
 
     ckpt_map: dict[str, Path] = {}
     for name in cfg.models.backbones:
@@ -287,6 +290,7 @@ def test_api_batch_predict_dataset_stats_and_review_queue(tmp_path: Path) -> Non
     cfg.data.splits_path = str(splits_path)
     cfg.data.split_summary_path = str(summary_path)
     cfg.data.dataset_metadata_path = str(meta_path)
+    cfg.food_validation.enabled = False  # Synthetic dark/green squares isolate quality/batch/review wiring
 
     app = create_app(cfg=cfg, allow_untrained_demo=True)
     routes = _route_map(app)
@@ -410,3 +414,76 @@ def test_api_batch_predict_dataset_stats_and_review_queue(tmp_path: Path) -> Non
     with pytest.raises(HTTPException) as bad_chat:
         routes["/api/chat"](ChatAssistantRequest(question="   ", use_ollama=False))
     assert bad_chat.value.status_code == 422
+
+
+def test_api_food_gate_rejects_non_food_and_preserves_batch(tmp_path: Path) -> None:
+    import torch
+    from food_spoilage.config import FoodValidationConfig
+    from food_spoilage.validation.food_gate import FoodImageValidator, FoodValidatorNet, REJECTION_USER_MESSAGE
+
+    class _ColorGate(FoodValidatorNet):
+        def __init__(self) -> None:
+            super().__init__(pretrained=False, dropout=0.0)
+
+        def forward_with_features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            ch1 = x[:, 1].mean(dim=(1, 2))
+            logits = torch.zeros((x.shape[0], 2), dtype=torch.float32, device=x.device)
+            emb = torch.zeros((x.shape[0], self.embedding_dim), dtype=torch.float32, device=x.device)
+            for i in range(x.shape[0]):
+                if float(ch1[i]) > 0.3:
+                    logits[i, 0], logits[i, 1] = -3.0, 3.0
+                else:
+                    logits[i, 0], logits[i, 1] = 3.0, -3.0
+                emb[i, 0] = 1.0
+            return logits, emb
+
+    proto = torch.zeros((1, 1024), dtype=torch.float32)
+    proto[0, 0] = 1.0
+    validator = FoodImageValidator(
+        model=_ColorGate(),
+        cfg=FoodValidationConfig(),
+        device="cpu",
+        food_prototypes=proto,
+        ood_uncertain_distance=0.4,
+        ood_reject_distance=1.2,
+    )
+
+    cfg = AppConfig()
+    cfg.project.device = "cpu"
+    cfg.project.output_dir = str(tmp_path / "outputs")
+    app = create_app(cfg=cfg, allow_untrained_demo=True, food_validator=validator)
+    routes = _route_map(app)
+
+    health = routes["/api/health"]()
+    assert health["food_validator_loaded"] is True
+    assert routes["/api/evaluation/food-validator"]()["available"] is False
+
+    # Rejected non-food red document/object upload
+    non_food_res = routes["/api/predict"](file=_png_upload(filename="book_page.png", size=(128, 128), color=(235, 30, 30)), t_amb=20.0, explain=True)
+    assert non_food_res["food_accepted"] is False
+    assert non_food_res["validation_status"] == "rejected"
+    assert non_food_res["predicted_stage"] is None
+    assert non_food_res["predicted_label"] is None
+    assert non_food_res["rsl_hours"] is None
+    assert non_food_res["gradcam_status"] == "skipped_food_gate"
+    assert non_food_res["food_validation"]["user_message"] == REJECTION_USER_MESSAGE
+
+    # Accepted green produce upload
+    food_res = routes["/api/predict"](file=_png_upload(filename="apple.png", size=(128, 128), color=(30, 220, 40)), t_amb=20.0, explain=False)
+    assert food_res["food_accepted"] is True
+    assert food_res["predicted_stage"] in (0, 1, 2, 3)
+
+    # Mixed batch separates food accepted from non-food rejected safely
+    mixed_batch = routes["/api/predict/batch"](
+        files=[
+            _png_upload(filename="fresh_veg.png", size=(128, 128), color=(30, 220, 40)),
+            _png_upload(filename="laptop.png", size=(128, 128), color=(235, 30, 30)),
+        ],
+        t_amb=15.0,
+        explain=False,
+    )
+    assert mixed_batch["batch_summary"]["succeeded"] == 1
+    assert mixed_batch["batch_summary"]["rejected_non_food_count"] == 1
+    assert mixed_batch["results"][0]["status"] == "ok"
+    assert mixed_batch["results"][1]["status"] == "rejected"
+    assert mixed_batch["results"][1]["prediction"]["predicted_stage"] is None

@@ -21,6 +21,8 @@ Reports server readiness, software-only scope, checkpoint availability (without 
   "calibrated": true,
   "model_mode": "trained_checkpoints",
   "device": "cuda",
+  "food_validator_loaded": true,
+  "food_validator_mode": "active_mobilenet_v3_small_gate",
   "rsl_validation_status": "heuristic_unvalidated"
 }
 ```
@@ -40,6 +42,10 @@ Classifies an uploaded or webcam-captured RGB image (`multipart/form-data`).
 - `food_category` (optional `str`, default `"generic"`): Heuristic category baseline (`generic`, `strawberry`, `leafy_greens`, `banana`, `tomato`, `cucumber`, `bell_pepper`, `apple`, `citrus`, `potato`).
 
 **Response Highlights:**
+- **Pre-Stage Food Image Validation Gate (`food_validation`, `food_accepted`, `validation_status`):** Runs `MobileNetV3-Small` + temperature calibration (`T=1.3239`) + 24-prototype embedding OOD check **before** the 3-CNN freshness models:
+  - `validation_status: "accepted"` (`food_accepted: true`): Proceeds to EfficientNetB0 + MobileNetV2 + DenseNet121 freshness classification, Grad-CAM++, and optional RSL.
+  - `validation_status: "rejected"` (`food_accepted: false`): Stops immediately before freshness models (`predicted_stage: null`, `predicted_label: null`, `rsl_hours: null`, `gradcam_status: "skipped_food_gate"`) and returns `"Invalid image. Please upload or capture an image containing food."` plus rejection reason.
+  - `validation_status: "uncertain"` (`food_accepted: false`): Stops before freshness models on borderline/OOD inputs and requests a clearer food image or manual review.
 - Individual model predictions, probabilities, confidences, entropies, and dynamic weights (`W_i`).
 - Ensemble dynamic prediction alongside `equal_weight_prediction` and `ensemble_comparison` (`methods_agree`, `disagreement_count`, etc.).
 - Separate confidence (`top_confidence`), Shannon entropy (`fused_entropy_bits`), normalized uncertainty (`normalized_uncertainty`), `review_required`, and explicit `confidence_note` stating confidence is not food-safety probability.
@@ -81,7 +87,7 @@ Processes multiple uploaded RGB images (`multipart/form-data`, up to `50` files 
 - `explain` (optional `bool`, default `false`): Whether to include Grad-CAM++ overlays per item.
 - `food_category` (optional `str`, default `"generic"`): Shared heuristic food-category profile when `t_amb` is set.
 
-**Response:** Returns `models_trained`, `model_mode`, `batch_summary` (`total_files`, `succeeded`, `failed`, `review_required_count`, `stage_distribution`, `mean_confidence`, `mean_entropy_bits`), and per-file `results`.
+**Response:** Returns `models_trained`, `model_mode`, `batch_summary` (`total_files`, `succeeded`, `rejected_non_food_count`, `uncertain_count`, `failed`, `review_required_count`, `stage_distribution`, `mean_confidence`, `mean_entropy_bits`), and per-file `results` (rejected/uncertain rows return `status: "rejected" | "uncertain"` with `predicted_stage: null` and are excluded from `stage_distribution`).
 
 ---
 
@@ -111,6 +117,8 @@ Recomputes the exact $Q_{10}$ shelf-life curve for a given `[p0, p1, p2, p3]` pr
 `GET /api/evaluation` returns the persisted held-out test evaluation report (`available: true`) including `weighted_f1`, calibration metrics (`ECE`, `Brier`, `NLL`), equal-vs-dynamic McNemar exact p-value, MC Dropout decomposition, OOD separation AUROCs (`Fused Entropy`, `Free Energy`, `MC MI`), perturbation robustness, CPU/CUDA latency + memory usage (`MB`), and Grad-CAM++ faithfulness curves.
 
 `GET /api/evaluation/external` returns isolated cross-dataset evaluation (`outputs/evaluation/external/external_evaluation_report.json`) when generated via `scripts/evaluate_external.py`.
+
+`GET /api/evaluation/food-validator` returns held-out multi-domain Food vs. Non-Food Gate precision, recall, F1-score, ROC-AUC, and per-domain False Acceptance Rate (`outputs/food_validator/food_validator_evaluation.json`).
 
 ---
 

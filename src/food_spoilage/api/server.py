@@ -69,6 +69,7 @@ from food_spoilage.shelf_life.rsl import (
 )
 from food_spoilage.utils.device import resolve_device
 from food_spoilage.utils.logging import get_logger
+from food_spoilage.validation.food_gate import FoodImageValidator
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MIN_IMAGE_DIM = 16
@@ -216,6 +217,8 @@ def create_app(
     allow_untrained_demo: bool = False,
     evaluation_report_path: str | Path | None = None,
     temperatures: Mapping[str, float] | None = None,
+    food_validator: FoodImageValidator | None = None,
+    food_validator_path: str | Path | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI backend for the React frontend."""
     app_cfg = cfg or load_config()
@@ -230,6 +233,7 @@ def create_app(
         or Path(app_cfg.project.output_dir) / "evaluation" / "evaluation_report.json"
     )
     external_eval_path = Path(app_cfg.project.output_dir) / "evaluation" / "external" / "external_evaluation_report.json"
+    food_val_report_path = Path(app_cfg.project.output_dir) / "food_validator" / "food_validator_evaluation.json"
     manifests_dir = Path(app_cfg.data.splits_path).parent
     review_queue_csv = manifests_dir / DEFAULT_REVIEW_QUEUE_CSV.name
     manual_reviews_json = manifests_dir / DEFAULT_MANUAL_REVIEWS_JSON.name
@@ -239,6 +243,14 @@ def create_app(
     storage_observations_csv = manifests_dir / DEFAULT_STORAGE_OBSERVATIONS_CSV.name
     rsl_regressor_json = Path(app_cfg.project.output_dir) / "shelf_life" / DEFAULT_RSL_REGRESSOR_JSON.name
     resolved_temps = temperatures or _load_calibration_temperatures(app_cfg)
+
+    resolved_food_validator = food_validator
+    if resolved_food_validator is None and app_cfg.food_validation.enabled:
+        fv_ckpt = Path(food_validator_path or app_cfg.food_validation.checkpoint_path)
+        if food_validator_path is not None or fv_ckpt.is_file():
+            resolved_food_validator = FoodImageValidator.from_checkpoint(
+                fv_ckpt, cfg=app_cfg.food_validation, device=device
+            )
 
     all_ckpts_exist = all(
         name in resolved_ckpts and resolved_ckpts[name].is_file()
@@ -255,7 +267,10 @@ def create_app(
             resolved_ckpts,
             cfg=app_cfg,
             temperatures=resolved_temps,
+            food_validator_path=food_validator_path,
         )
+        if resolved_food_validator is not None:
+            predictor.food_validator = resolved_food_validator
         models_trained = True
         model_mode = "trained_checkpoints"
     elif allow_untrained_demo:
@@ -269,7 +284,11 @@ def create_app(
             )
             for name in app_cfg.models.backbones
         }
-        predictor = FoodSpoilagePredictor(models=demo_models, cfg=app_cfg)
+        predictor = FoodSpoilagePredictor(
+            models=demo_models,
+            cfg=app_cfg,
+            food_validator=resolved_food_validator,
+        )
         models_trained = False
         model_mode = "untrained_demo"
 
@@ -336,6 +355,12 @@ def create_app(
                 for name in app_cfg.models.backbones
             },
             "backbones": backbone_specs,
+            "food_validator_loaded": bool(predictor is not None and predictor.food_validator is not None),
+            "food_validator_mode": (
+                "active_mobilenet_v3_small_gate"
+                if (predictor is not None and predictor.food_validator is not None)
+                else "not_loaded"
+            ),
             "rsl_validation_status": app_cfg.shelf_life.validation_status,
         }
 
@@ -362,7 +387,7 @@ def create_app(
         aligned_rgb = aligned_rgbs[0]
 
         rsl_curve: list[dict[str, float]] = []
-        if t_amb is not None:
+        if t_amb is not None and pred.food_accepted and pred.predicted_stage is not None:
             prof = resolve_food_rsl_profile(food_category)
             use_custom_cat = prof["category"] != "generic"
             fused_vec = torch.tensor(list(pred.fused_probabilities.values()), dtype=torch.float32)
@@ -381,22 +406,22 @@ def create_app(
 
         overlays_b64 = (
             {k: _array_to_png_data_url(v) for k, v in pred.gradcam_overlays.items()}
-            if (explain and pred.gradcam_status == "ok")
+            if (pred.food_accepted and explain and pred.gradcam_status == "ok")
             else {}
         )
         raw_heatmaps_b64 = (
             {k: _array_to_png_data_url(v) for k, v in pred.gradcam_raw_heatmaps_rgb.items()}
-            if (explain and pred.gradcam_status == "ok")
+            if (pred.food_accepted and explain and pred.gradcam_status == "ok")
             else {}
         )
         ensemble_overlay_b64 = (
             _array_to_png_data_url(pred.ensemble_overlay)
-            if (explain and pred.gradcam_status == "ok" and pred.ensemble_overlay is not None)
+            if (pred.food_accepted and explain and pred.gradcam_status == "ok" and pred.ensemble_overlay is not None)
             else None
         )
         ensemble_raw_b64 = (
             _array_to_png_data_url(pred.ensemble_raw_heatmap_rgb)
-            if (explain and pred.gradcam_status == "ok" and pred.ensemble_raw_heatmap_rgb is not None)
+            if (pred.food_accepted and explain and pred.gradcam_status == "ok" and pred.ensemble_raw_heatmap_rgb is not None)
             else None
         )
 
@@ -506,6 +531,8 @@ def create_app(
         confidences: list[float] = []
         entropies: list[float] = []
         review_count = 0
+        rejected_count = 0
+        uncertain_count = 0
 
         for upload in files:
             safe_name = Path(upload.filename or "unnamed_image").name
@@ -520,20 +547,41 @@ def create_app(
                     compute_faith=False,
                     food_category=resolved_cat,
                 )
-                stage_lbl = str(pred_payload["predicted_label"])
-                stage_counts[stage_lbl] = stage_counts.get(stage_lbl, 0) + 1
-                confidences.append(float(pred_payload["top_confidence"]))
-                entropies.append(float(pred_payload["fused_entropy_bits"]))
-                if pred_payload["review_required"]:
-                    review_count += 1
-                results.append(
-                    {
-                        "filename": clean_name,
-                        "status": "ok",
-                        "error": None,
-                        "prediction": pred_payload,
-                    }
-                )
+                food_accepted = bool(pred_payload.get("food_accepted", True))
+                val_status = str(pred_payload.get("validation_status", "accepted"))
+                fv_info = pred_payload.get("food_validation") or {}
+
+                if food_accepted:
+                    stage_lbl = str(pred_payload["predicted_label"])
+                    stage_counts[stage_lbl] = stage_counts.get(stage_lbl, 0) + 1
+                    confidences.append(float(pred_payload["top_confidence"]))
+                    entropies.append(float(pred_payload["fused_entropy_bits"]))
+                    if pred_payload["review_required"]:
+                        review_count += 1
+                    results.append(
+                        {
+                            "filename": clean_name,
+                            "status": "ok",
+                            "error": None,
+                            "prediction": pred_payload,
+                        }
+                    )
+                else:
+                    if val_status == "uncertain":
+                        uncertain_count += 1
+                        review_count += 1
+                        row_status = "uncertain"
+                    else:
+                        rejected_count += 1
+                        row_status = "rejected"
+                    results.append(
+                        {
+                            "filename": clean_name,
+                            "status": row_status,
+                            "error": str(fv_info.get("user_message") or fv_info.get("reason") or "Image blocked by food gate."),
+                            "prediction": pred_payload,
+                        }
+                    )
             except HTTPException as exc:
                 results.append(
                     {
@@ -564,13 +612,15 @@ def create_app(
                 )
 
         succeeded = sum(1 for r in results if r["status"] == "ok")
-        failed = len(results) - succeeded
+        failed = sum(1 for r in results if r["status"] == "error")
         return {
             "models_trained": models_trained,
             "model_mode": model_mode,
             "batch_summary": {
                 "total_files": len(results),
                 "succeeded": succeeded,
+                "rejected_non_food_count": rejected_count,
+                "uncertain_count": uncertain_count,
                 "failed": failed,
                 "review_required_count": review_count,
                 "stage_distribution": stage_counts,
@@ -720,6 +770,21 @@ def create_app(
         return {
             "available": True,
             "report": ext_report,
+            "message": None,
+        }
+
+    @app.get("/api/evaluation/food-validator")
+    def food_validator_evaluation_report() -> dict[str, Any]:
+        fv_report = _safe_load_json(food_val_report_path)
+        if fv_report is None:
+            return {
+                "available": False,
+                "report": None,
+                "message": "No food-vs-non-food evaluation report generated yet. Run scripts/train_food_validator.py.",
+            }
+        return {
+            "available": True,
+            "report": fv_report,
             "message": None,
         }
 

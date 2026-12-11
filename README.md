@@ -15,6 +15,14 @@
 ```text
 [Webcam Capture or File Upload] (224x224 RGB, ImageNet Norm)
         │
+        ▼
+  Image Quality Check (Blur, Dark Lighting, Glare, Resolution — Non-Blocking)
+        │
+        ▼
+  Food vs. Non-Food + OOD Gate (MobileNetV3-Small + 24 Food Prototypes)
+        ├──► Rejected (Non-Food) / Uncertain ──► STOP (No Stage, No History/PDF)
+        ▼
+  Accepted Food ──► Parallel Freshness Ensemble
         ├──► EfficientNetB0 (Dropout 0.35 → 4-stage logits)
         ├──► MobileNetV2    (Dropout 0.35 → 4-stage logits)
         └──► DenseNet121    (Dropout 0.35 → 4-stage logits)
@@ -71,6 +79,10 @@ See [docs/architecture_traceability.md](docs/architecture_traceability.md) and [
   - **Robustness & Grad-CAM++:** Bright glare drops accuracy from `0.6667` to `0.5578` (`manual_review_rate 15.5% → 27.9%`); `25%` occlusion increases review rate to `36.9%`. Across `6` diagnostic samples, ensemble Grad-CAM++ Deletion/Insertion AUCs measured `0.8185 / 0.9275`.
   - **Latency & Memory (`batch_size = 1`):** CUDA (`GTX 1650`) `ensemble_no_gradcam`: `47.40 ms` (`159.59 MB` peak VRAM allocated, `1393.63 MB` RSS); `ensemble_with_gradcam_pp`: `155.19 ms` (`279.18 MB` peak VRAM allocated). CPU: `138.80 ms` (`1491.24 MB` RSS) / `395.94 ms` with Grad-CAM++ (`1615.16 MB` RSS).
   - **Heuristic RSL & Longitudinal Observations:** Supported across `10` commodity priors (`generic` default `(168/72/24/0h, Q10=2.1)` + 9 produce profiles) alongside a persistent observation ledger (`storage_observations.json`) and 5-fold CV Ridge regressor strictly gated at `≥ 15` real endpoints; without empirical endpoint observations, outputs remain explicitly labeled `HEURISTIC ESTIMATE - NOT EXPERIMENTALLY VALIDATED`.
+- **Food Image Validation & Non-Food Rejection Gate (`outputs/food_validator/food_validator_evaluation.md`):**
+  - **Dataset & Architecture:** `MobileNetV3-Small` pretrained on ImageNet-1K and fine-tuned on `3,263` curated multi-domain RGB photographs ([food_validation_splits.csv](data/manifests/food_validation_splits.csv): `train=2,291`, `val=503`, `test=469`, `0` SHA-256 overlap with the `873` `FruQ-DB` test split) paired with validation temperature calibration (`T = 1.3239`) and `24` normalized food embedding prototypes for OOD distance gating (`Accept`, `Uncertain`, `Reject`) prior to executing the 3-CNN freshness models.
+  - **Held-Out Multi-Domain Test (`N = 469`, `food = 215`, `non_food = 254`):** Gate Accuracy `96.38%`, ROC-AUC `0.9992`, Food Precision `0.9901` / Recall `0.9302` / F1 `0.9592` (`0` hard false rejections), Non-Food Precision `0.9438` / Recall `0.9921` / F1 `0.9674`, **False Acceptance Rate (FAR) = `0.79%`** (`2/254`; per-domain FAR = `0.00%` across `doc_book_page`, `electronics`, `clothes_shoes`, `people`, `vehicles`; `2.56%` `furniture_household`; `3.70%` `animals`).
+  - **Unseen `FruQ-DB` Produce (`N = 873`) & Degraded Stress:** `0 / 873` unseen produce images falsely rejected (`100.00%` Stages `0/1/2` accepted; `69.55%` Stage `3` rotten accepted and `30.45%` held safely as `uncertain` for manual review). Under Gaussian blur (`r=2.5`), low light (`0.28x`), and bright glare (`1.65x`), Non-Food FAR remained `0.00%`, `0.39%`, and `0.39%` (`ROC-AUC 0.9987–0.9993`).
 
 ---
 
@@ -136,6 +148,14 @@ Expected checkpoints saved automatically under:
 - `outputs/efficientnet_b0/checkpoints/best_efficientnet_b0.pt`
 - `outputs/mobilenet_v2/checkpoints/best_mobilenet_v2.pt`
 - `outputs/densenet121/checkpoints/best_densenet121.pt`
+- `outputs/food_validator/best_food_validator.pt` (Food vs. Non-Food Gate)
+
+### Step 1B — Curate & Train Food vs. Non-Food Pre-Gate (`MobileNetV3-Small` + OOD Prototypes)
+```powershell
+.\.venv\Scripts\python.exe scripts\curate_food_validation_dataset.py --raw-dir data\raw\food_validation --manifests-dir data\manifests --fruq-splits data\manifests\splits.csv --seed 42
+.\.venv\Scripts\python.exe scripts\train_food_validator.py --config configs\default.yaml --splits data\manifests\food_validation_splits.csv --fruq-splits data\manifests\splits.csv --out-dir outputs\food_validator --epochs 10 --batch-size 32 --lr 2e-4
+```
+Saves `outputs/food_validator/best_food_validator.pt`, `food_validator_evaluation.json`, and `food_validator_evaluation.md`.
 
 ### Step 2 — Reproduce Full Test Evaluation, Calibration & Robustness
 ```powershell
@@ -175,10 +195,10 @@ With optional manual storage temperature, produce RSL profile, and Monte Carlo D
 See [docs/api.md](docs/api.md), [docs/external_evaluation_protocol.md](docs/external_evaluation_protocol.md), and [docs/future_ollama_assistant.md](docs/future_ollama_assistant.md) for endpoint payloads, external benchmark safeguards, and the Phase 8 future Ollama architectural boundary.
 
 - **Web Views (`frontend/src/pages/`):**
-  - **Analyzer (`AnalyzerPage`):** Webcam capture & image upload with non-blocking lighting/blur/resolution warnings, side-by-side original vs. Grad-CAM++ ensemble & per-backbone maps (`0.0–1.0` legend), interactive defect bounding-box `IoU` / `Dice` / `Pointing Game` overlap calculator, MC Dropout (`T=10`) epistemic toggle, equal-vs-dynamic comparison, separate confidence vs. Shannon uncertainty, optional commodity-aware manual `T_amb` RSL simulation (`hours` & `days` + heuristic disclosure), grounded AI Explanation Chatbot (`Ollama` live or offline deterministic fallback), and client-side academic PDF export (`jsPDF`).
-  - **Batch (`BatchPage`):** Multi-image evaluation (up to `50` files per request) with isolated per-file error recovery and CSV export.
-  - **History (`HistoryPage`):** Browser `localStorage` history with stage/date filters, CSV export, delete/confirm-clear controls, detail drill-down, and PDF export.
-  - **Evaluation & Models (`EvaluationPage`):** Interactive SVG bar charts comparing real test Accuracy, Macro Precision/Recall/F1, `Weighted F1`, McNemar exact p-value, per-backbone ensemble contribution weights, CPU vs. CUDA latency & memory (`VRAM` / `RSS`), MC Dropout epistemic stats, OOD separation AUROC, per-cluster breakdown, and independent external benchmark card from `evaluation_report.json` / `external_evaluation.json`.
+  - **Analyzer (`AnalyzerPage`):** Webcam capture & image upload with non-blocking lighting/blur/resolution warnings, **Food-vs-Non-Food + OOD validation gate card** (blocks non-food/uncertain inputs before running freshness CNNs and prevents saving them to history/PDFs), side-by-side original vs. Grad-CAM++ ensemble & per-backbone maps (`0.0–1.0` legend), interactive defect bounding-box `IoU` / `Dice` / `Pointing Game` overlap calculator, MC Dropout (`T=10`) epistemic toggle, equal-vs-dynamic comparison, separate confidence vs. Shannon uncertainty, optional commodity-aware manual `T_amb` RSL simulation (`hours` & `days` + heuristic disclosure), grounded AI Explanation Chatbot (`Ollama` live or offline deterministic fallback), and client-side academic PDF export (`jsPDF`).
+  - **Batch (`BatchPage`):** Multi-image evaluation (up to `50` files per request) with isolated Food Gate filtering (`Accepted` / `Rejected (Non-Food)` / `Uncertain`), per-file error recovery, and CSV export excluding rejected items from freshness distributions.
+  - **History (`HistoryPage`):** Browser `localStorage` history (strictly food-accepted predictions) with stage/date filters, CSV export, delete/confirm-clear controls, detail drill-down, and PDF export.
+  - **Evaluation & Models (`EvaluationPage`):** Interactive SVG bar charts comparing real test Accuracy, Macro Precision/Recall/F1, `Weighted F1`, McNemar exact p-value, per-backbone ensemble contribution weights, CPU vs. CUDA latency & memory (`VRAM` / `RSS`), MC Dropout epistemic stats, OOD separation AUROC, per-cluster breakdown, Food-vs-Non-Food Gate per-domain FAR metrics, and independent external benchmark card from `evaluation_report.json` / `food_validator_evaluation.json` / `external_evaluation.json`.
   - **Dataset & Review (`DatasetDashboardPage`):** Curated `FruQ-DB` distribution, split balance, ambiguity statistics, longitudinal storage endpoint logger + data-gated empirical Ridge calibrator, and interactive Stage 1/2 human review queue with CSV/JSON export.
   - **Credits (`CreditsPage`):** Synchronized `v0.2.0` team/guide/institution placeholders (`frontend/src/data/credits.ts`, editable manually without inventing personal data).
 

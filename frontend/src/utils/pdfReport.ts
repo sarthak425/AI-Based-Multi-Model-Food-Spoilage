@@ -20,6 +20,9 @@ export function buildPredictionPdfDocument(
   prediction: PredictionResponse,
   timestampIso = new Date().toISOString(),
 ): jsPDF {
+  if (prediction.food_accepted === false || prediction.predicted_stage === null) {
+    throw new Error("Rejected or uncertain images cannot be exported as freshness reports.");
+  }
   const doc = new jsPDF({ unit: "mm", format: "a4" });
   const pageW = doc.internal.pageSize.getWidth();
   let y = 14;
@@ -53,15 +56,17 @@ export function buildPredictionPdfDocument(
   doc.roundedRect(14, y, pageW - 28, 26, 2, 2, "FD");
   doc.setFont("helvetica", "bold");
   doc.setFontSize(11);
-  doc.text(`Dynamic Ensemble Prediction: Stage ${prediction.predicted_stage} — ${prediction.predicted_label}`, 18, y + 7);
+  doc.text(`Dynamic Ensemble Prediction: Stage ${prediction.predicted_stage} — ${prediction.predicted_label ?? ""}`, 18, y + 7);
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
+  const topConf = prediction.top_confidence ?? 0;
+  const fusedEnt = prediction.fused_entropy_bits ?? 0;
   const normUnc =
-    prediction.normalized_uncertainty !== undefined
+    prediction.normalized_uncertainty !== undefined && prediction.normalized_uncertainty !== null
       ? `${(prediction.normalized_uncertainty * 100).toFixed(1)}%`
-      : `${((prediction.fused_entropy_bits / 2.0) * 100).toFixed(1)}%`;
+      : `${((fusedEnt / 2.0) * 100).toFixed(1)}%`;
   doc.text(
-    `Top-Class Confidence: ${(prediction.top_confidence * 100).toFixed(2)}%   |   Shannon Entropy: ${prediction.fused_entropy_bits.toFixed(4)} bits (${normUnc} normalized)`,
+    `Top-Class Confidence: ${(topConf * 100).toFixed(2)}%   |   Shannon Entropy: ${fusedEnt.toFixed(4)} bits (${normUnc} normalized)`,
     18,
     y + 13.5,
   );

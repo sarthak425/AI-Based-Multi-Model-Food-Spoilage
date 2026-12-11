@@ -2,10 +2,14 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEv
 import {
   AlertTriangle,
   Camera,
+  CheckCircle2,
   Eye,
   Flame,
   Info,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
   Thermometer,
   Trash2,
   Upload,
@@ -223,8 +227,10 @@ export function AnalyzerPage({
         foodCategory,
       );
       setResult(pred);
-      appendHistoryEntry(pred);
-      onHistoryUpdated?.();
+      if (pred.food_accepted !== false && pred.predicted_stage !== null) {
+        appendHistoryEntry(pred);
+        onHistoryUpdated?.();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Prediction request failed.");
     } finally {
@@ -358,6 +364,30 @@ export function AnalyzerPage({
             <Upload size={18} />
             1. RGB Image Input (Upload or Webcam)
           </h2>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "0.5rem",
+              fontSize: "0.78rem",
+              color: "var(--text-muted)",
+              marginBottom: "0.75rem",
+              padding: "0.45rem 0.65rem",
+              borderRadius: 8,
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <span>
+              <ShieldCheck size={13} style={{ verticalAlign: "text-bottom", marginRight: 4, color: "#0f6b47" }} />
+              Pre-Gate:{" "}
+              {health?.food_validator_loaded
+                ? "Food vs. Non-Food + OOD Validator Active"
+                : "Food Gate Waiting / Not Loaded"}
+            </span>
+          </div>
 
           <div className="nav-tabs" style={{ marginBottom: "0.85rem", width: "100%" }} role="tablist">
             <button
@@ -677,8 +707,133 @@ export function AnalyzerPage({
                 for heuristic RSL estimation, and click <strong>Analyze Freshness Stage</strong>.
               </p>
             </div>
+          ) : result.food_accepted === false ? (
+            <div className="card" style={{ borderColor: result.validation_status === "uncertain" ? "#d97706" : "#dc2626" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.65rem", marginBottom: "0.85rem" }}>
+                <span
+                  className="stage-badge"
+                  style={{
+                    background: result.validation_status === "uncertain" ? "#fef3c7" : "#fee2e2",
+                    color: result.validation_status === "uncertain" ? "#92400e" : "#991b1b",
+                  }}
+                >
+                  {result.validation_status === "uncertain" ? <ShieldAlert size={16} /> : <ShieldOff size={16} />}
+                  Food Validation:{" "}
+                  {result.validation_status === "uncertain"
+                    ? "UNCERTAIN — Retake or Manual Review"
+                    : "REJECTED — Non-Food Image"}
+                </span>
+                <span className="tag-pill placeholder">Freshness Stage Skipped</span>
+              </div>
+
+              <div
+                className={`banner ${result.validation_status === "uncertain" ? "warn" : "danger"}`}
+                role="alert"
+              >
+                <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: "1rem" }}>
+                    {result.food_validation?.user_message ??
+                      "Invalid image. Please upload or capture an image containing food."}
+                  </div>
+                  <div style={{ marginTop: "0.3rem", fontSize: "0.86rem" }}>
+                    <strong>Reason:</strong> {result.food_validation?.reason ?? result.review_reason}
+                  </div>
+                </div>
+              </div>
+
+              <div className="kpi-grid">
+                <div className="kpi-box">
+                  <div className="kpi-label">Food Probability</div>
+                  <div className="kpi-value">
+                    {result.food_validation?.food_probability !== null && result.food_validation?.food_probability !== undefined
+                      ? `${(result.food_validation.food_probability * 100).toFixed(1)}%`
+                      : "—"}
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Gate Entropy</div>
+                  <div className="kpi-value">
+                    {result.food_validation?.entropy_bits !== null && result.food_validation?.entropy_bits !== undefined
+                      ? `${result.food_validation.entropy_bits.toFixed(3)} b`
+                      : "—"}
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">OOD Cosine Dist</div>
+                  <div className="kpi-value">
+                    {result.food_validation?.ood_distance !== null && result.food_validation?.ood_distance !== undefined
+                      ? result.food_validation.ood_distance.toFixed(3)
+                      : "—"}
+                  </div>
+                  <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                    {result.food_validation?.is_ood ? "Out-of-Distribution" : "Within boundary"}
+                  </div>
+                </div>
+              </div>
+
+              {result.image_quality?.has_warnings && (
+                <div className="banner warn" style={{ marginTop: "0.85rem", marginBottom: 0 }}>
+                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>
+                    <strong>Image Quality Notes:</strong>{" "}
+                    {result.image_quality.warnings.map((w) => w.message).join(" ")}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", gap: "1rem", flexWrap: "wrap", marginTop: "1rem" }}>
+                {result.visualizations?.input_rgb && (
+                  <img
+                    src={result.visualizations.input_rgb}
+                    alt="Rejected or uncertain input preview"
+                    style={{ width: 96, height: 96, borderRadius: 8, objectFit: "cover", border: "1px solid var(--border)" }}
+                  />
+                )}
+                <div style={{ flex: 1, minWidth: 220 }}>
+                  <p style={{ margin: "0 0 0.65rem", fontSize: "0.84rem", color: "var(--text-muted)" }}>
+                    The 3-CNN freshness ensemble did not run, and this image was NOT recorded in prediction
+                    history or PDF reports.
+                  </p>
+                  <button type="button" className="secondary-btn" onClick={clearSelection}>
+                    <RefreshCw size={14} />
+                    Upload or Capture a Food Image
+                  </button>
+                </div>
+              </div>
+            </div>
           ) : (
-            <PredictionDetailsView result={result} sourceFile={selectedFile} foodCategory={foodCategory} />
+            <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+              {result.food_validation && (
+                <div
+                  className="card"
+                  style={{
+                    padding: "0.75rem 1rem",
+                    borderColor: "#15803d",
+                    background: "var(--surface)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: "0.5rem",
+                  }}
+                >
+                  <span style={{ fontWeight: 700, fontSize: "0.86rem", color: "#15803d" }}>
+                    <CheckCircle2 size={15} style={{ verticalAlign: "text-bottom", marginRight: 5 }} />
+                    Food Validation: Accepted
+                  </span>
+                  <span style={{ fontSize: "0.8rem", color: "var(--text-muted)" }} className="mono">
+                    {result.food_validation.food_probability !== null
+                      ? `P(food) = ${(result.food_validation.food_probability * 100).toFixed(1)}%`
+                      : "Gate bypassed/not loaded"}
+                    {result.food_validation.ood_distance !== null
+                      ? ` · OOD dist = ${result.food_validation.ood_distance.toFixed(3)}`
+                      : ""}
+                  </span>
+                </div>
+              )}
+              <PredictionDetailsView result={result} sourceFile={selectedFile} foodCategory={foodCategory} />
+            </div>
           )}
           <div style={{ marginTop: "1rem" }}>
             <AssistantPanel prediction={result} />

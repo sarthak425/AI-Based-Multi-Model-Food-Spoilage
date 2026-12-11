@@ -11,6 +11,8 @@ function downloadBatchCsv(data: BatchPredictionResponse): void {
   const headers = [
     "filename",
     "status",
+    "validation_status",
+    "food_probability",
     "error",
     "predicted_stage",
     "predicted_label",
@@ -29,27 +31,34 @@ function downloadBatchCsv(data: BatchPredictionResponse): void {
 
   for (const item of data.results) {
     const p = item.prediction;
+    const isFoodOk = p && p.food_accepted !== false && p.predicted_stage !== null;
     const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     lines.push(
       [
         esc(item.filename),
         esc(item.status),
-        esc(item.error ?? ""),
-        esc(p ? p.predicted_stage : ""),
-        esc(p ? p.predicted_label : ""),
-        esc(p?.equal_weight_prediction?.predicted_stage ?? ""),
-        esc(p?.ensemble_comparison?.methods_agree ?? ""),
-        esc(p ? (p.top_confidence * 100).toFixed(2) : ""),
-        esc(p ? p.fused_entropy_bits.toFixed(4) : ""),
+        esc(p?.validation_status ?? item.status),
         esc(
-          p
+          p?.food_validation?.food_probability !== null && p?.food_validation?.food_probability !== undefined
+            ? p.food_validation.food_probability.toFixed(4)
+            : "",
+        ),
+        esc(item.error ?? ""),
+        esc(isFoodOk ? p.predicted_stage : ""),
+        esc(isFoodOk ? p.predicted_label : ""),
+        esc(isFoodOk ? p?.equal_weight_prediction?.predicted_stage ?? "" : ""),
+        esc(isFoodOk ? p?.ensemble_comparison?.methods_agree ?? "" : ""),
+        esc(isFoodOk && p.top_confidence !== null ? (p.top_confidence * 100).toFixed(2) : ""),
+        esc(isFoodOk && p.fused_entropy_bits !== null ? p.fused_entropy_bits.toFixed(4) : ""),
+        esc(
+          isFoodOk && p.fused_entropy_bits !== null
             ? ((p.normalized_uncertainty ?? p.fused_entropy_bits / 2.0) * 100).toFixed(1)
             : "",
         ),
         esc(p ? p.review_required : ""),
-        esc(p && p.rsl_hours !== null ? p.rsl_hours.toFixed(2) : ""),
-        esc(p && p.rsl_days != null ? p.rsl_days.toFixed(2) : ""),
-        esc(p && p.t_amb_celsius !== null ? p.t_amb_celsius.toFixed(1) : ""),
+        esc(isFoodOk && p.rsl_hours !== null ? p.rsl_hours.toFixed(2) : ""),
+        esc(isFoodOk && p.rsl_days != null ? p.rsl_days.toFixed(2) : ""),
+        esc(isFoodOk && p.t_amb_celsius !== null ? p.t_amb_celsius.toFixed(1) : ""),
         esc(p?.image_quality?.warnings.map((w) => w.code).join(";") ?? ""),
       ].join(","),
     );
@@ -216,19 +225,21 @@ export function BatchPage({ health }: BatchPageProps) {
 
             <div className="kpi-grid-4">
               <div className="kpi-box">
-                <div className="kpi-label">Succeeded</div>
+                <div className="kpi-label">Food Accepted</div>
                 <div className="kpi-value">{batchResult.batch_summary.succeeded}</div>
               </div>
               <div className="kpi-box">
-                <div className="kpi-label">Failed / Invalid</div>
-                <div className="kpi-value">{batchResult.batch_summary.failed}</div>
+                <div className="kpi-label">Rejected (Non-Food)</div>
+                <div className="kpi-value">{batchResult.batch_summary.rejected_non_food_count ?? 0}</div>
               </div>
               <div className="kpi-box">
-                <div className="kpi-label">Manual Review Flagged</div>
-                <div className="kpi-value">{batchResult.batch_summary.review_required_count}</div>
+                <div className="kpi-label">Uncertain / Invalid</div>
+                <div className="kpi-value">
+                  {(batchResult.batch_summary.uncertain_count ?? 0) + batchResult.batch_summary.failed}
+                </div>
               </div>
               <div className="kpi-box">
-                <div className="kpi-label">Mean Entropy</div>
+                <div className="kpi-label">Mean Entropy (Food)</div>
                 <div className="kpi-value">
                   {batchResult.batch_summary.mean_entropy_bits !== null
                     ? `${batchResult.batch_summary.mean_entropy_bits.toFixed(3)} b`
@@ -245,18 +256,19 @@ export function BatchPage({ health }: BatchPageProps) {
                 <thead>
                   <tr>
                     <th>Filename</th>
-                    <th>Status</th>
+                    <th>Food Gate</th>
                     <th>Ensemble Stage</th>
                     <th>Confidence</th>
                     <th>Uncertainty</th>
                     <th>Equal vs Dyn</th>
                     <th>Heuristic RSL</th>
-                    <th>Warnings / Notes</th>
+                    <th>Warnings / Rejection Reason</th>
                   </tr>
                 </thead>
                 <tbody>
                   {batchResult.results.map((item, idx) => {
                     const p = item.prediction;
+                    const foodOk = item.status === "ok" && p && p.food_accepted !== false && p.predicted_stage !== null;
                     return (
                       <tr key={`${item.filename}-${idx}`}>
                         <td className="mono">{item.filename}</td>
@@ -264,14 +276,22 @@ export function BatchPage({ health }: BatchPageProps) {
                           {item.status === "ok" ? (
                             <span className="tag-pill" style={{ color: "#15803d" }}>
                               <CheckCircle2 size={12} style={{ verticalAlign: "text-bottom", marginRight: 3 }} />
-                              OK
+                              Food Accepted
+                            </span>
+                          ) : item.status === "rejected" ? (
+                            <span className="tag-pill" style={{ background: "#fee2e2", color: "#991b1b" }}>
+                              Rejected (Non-Food)
+                            </span>
+                          ) : item.status === "uncertain" ? (
+                            <span className="tag-pill" style={{ background: "#fef3c7", color: "#92400e" }}>
+                              Uncertain
                             </span>
                           ) : (
                             <span className="tag-pill placeholder">Error</span>
                           )}
                         </td>
                         <td>
-                          {p ? (
+                          {foodOk ? (
                             <span className={`stage-badge stage-${p.predicted_stage}`}>
                               Stage {p.predicted_stage}
                             </span>
@@ -279,26 +299,30 @@ export function BatchPage({ health }: BatchPageProps) {
                             "—"
                           )}
                         </td>
-                        <td className="mono">{p ? `${(p.top_confidence * 100).toFixed(1)}%` : "—"}</td>
                         <td className="mono">
-                          {p ? `${p.fused_entropy_bits.toFixed(3)}b` : "—"}
+                          {foodOk && p.top_confidence !== null ? `${(p.top_confidence * 100).toFixed(1)}%` : "—"}
                         </td>
                         <td className="mono">
-                          {p?.ensemble_comparison
+                          {foodOk && p.fused_entropy_bits !== null ? `${p.fused_entropy_bits.toFixed(3)}b` : "—"}
+                        </td>
+                        <td className="mono">
+                          {foodOk && p?.ensemble_comparison
                             ? p.ensemble_comparison.methods_agree
                               ? "Agree"
                               : `Eq:${p.ensemble_comparison.equal_weight_stage} vs Dyn:${p.predicted_stage}`
                             : "—"}
                         </td>
                         <td className="mono">
-                          {p && p.rsl_hours !== null
+                          {foodOk && p && p.rsl_hours !== null
                             ? `${p.rsl_hours.toFixed(1)}h (${(p.rsl_days ?? p.rsl_hours / 24).toFixed(1)}d)`
-                            : "Skipped"}
+                            : foodOk
+                              ? "Skipped"
+                              : "—"}
                         </td>
                         <td style={{ fontSize: "0.78rem", color: item.error ? "var(--danger-text)" : "var(--text-muted)" }}>
                           {item.error
                             ? item.error
-                            : p?.review_required
+                            : foodOk && p?.review_required
                               ? `Manual Review (${p.review_reason})`
                               : p?.image_quality?.has_warnings
                                 ? p.image_quality.warnings.map((w) => w.code).join(", ")

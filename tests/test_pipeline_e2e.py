@@ -42,6 +42,7 @@ def test_e2e_synthetic_train_eval_and_predict(tmp_path: Path) -> None:
     cfg.project.device = "cpu"
     cfg.project.output_dir = str(tmp_path / "outputs")
     cfg.models.pretrained = False
+    cfg.food_validation.enabled = False  # Synthetic random RGB noise isolates 3-CNN pipeline mechanics
     cfg.training.batch_size = 4
     cfg.training.micro_batch_size = 2  # Exercises gradient accumulation (2 steps)
     cfg.training.epochs = 2

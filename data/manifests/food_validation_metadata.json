@@ -1,0 +1,97 @@
+{
+  "total_images": 3263,
+  "label_distribution": {
+    "non_food": 1695,
+    "food": 1568
+  },
+  "domain_distribution": {
+    "food_meat_prepared": 407,
+    "food_cooked_dish": 366,
+    "food_fresh_produce": 355,
+    "doc_book_page": 335,
+    "food_rotten_produce": 320,
+    "clothes_shoes": 300,
+    "furniture_household": 260,
+    "electronics": 260,
+    "vehicles": 180,
+    "animals": 180,
+    "people": 180,
+    "food_mild_produce": 120
+  },
+  "split_distribution": {
+    "train": 2291,
+    "val": 503,
+    "test": 469
+  },
+  "domain_by_split": {
+    "animals": {
+      "test": 27,
+      "train": 126,
+      "val": 27
+    },
+    "clothes_shoes": {
+      "test": 45,
+      "train": 210,
+      "val": 45
+    },
+    "doc_book_page": {
+      "test": 50,
+      "train": 234,
+      "val": 51
+    },
+    "electronics": {
+      "test": 39,
+      "train": 182,
+      "val": 39
+    },
+    "food_cooked_dish": {
+      "test": 80,
+      "train": 243,
+      "val": 43
+    },
+    "food_fresh_produce": {
+      "test": 35,
+      "train": 265,
+      "val": 55
+    },
+    "food_meat_prepared": {
+      "test": 100,
+      "train": 265,
+      "val": 42
+    },
+    "food_mild_produce": {
+      "test": 0,
+      "train": 90,
+      "val": 30
+    },
+    "food_rotten_produce": {
+      "test": 0,
+      "train": 242,
+      "val": 78
+    },
+    "furniture_household": {
+      "test": 39,
+      "train": 182,
+      "val": 39
+    },
+    "people": {
+      "test": 27,
+      "train": 126,
+      "val": 27
+    },
+    "vehicles": {
+      "test": 27,
+      "train": 126,
+      "val": 27
+    }
+  },
+  "fruq_test_hash_overlap": 0,
+  "sources": [
+    "FruQ-DB",
+    "HuggingFaceM4/DocumentVQA",
+    "ashraq/fashion-product-images-small",
+    "ethz/food101",
+    "flwrlabs/caltech101",
+    "nielsr/funsd"
+  ]
+}

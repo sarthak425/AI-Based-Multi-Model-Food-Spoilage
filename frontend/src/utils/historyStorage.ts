@@ -39,6 +39,10 @@ export function savePredictionHistory(entries: PredictionHistoryEntry[]): void {
 }
 
 export function appendHistoryEntry(prediction: PredictionResponse): PredictionHistoryEntry[] {
+  // Never store non-food rejected or uncertain gate outcomes in freshness prediction history
+  if (prediction.food_accepted === false || prediction.predicted_stage === null) {
+    return loadPredictionHistory();
+  }
   const entry: PredictionHistoryEntry = {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     createdAtIso: new Date().toISOString(),

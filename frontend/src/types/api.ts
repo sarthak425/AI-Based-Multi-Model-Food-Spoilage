@@ -32,7 +32,24 @@ export interface HealthResponse {
   classes: ClassMeta[];
   checkpoints: Record<string, CheckpointAvailability>;
   backbones: BackboneSpec[];
+  food_validator_loaded?: boolean;
+  food_validator_mode?: string;
   rsl_validation_status: "heuristic_unvalidated" | "empirically_validated";
+}
+
+export interface FoodValidationInfo {
+  validation_status: "accepted" | "rejected" | "uncertain" | "not_loaded";
+  accepted: boolean;
+  predicted_category: "food" | "non_food" | "uncertain";
+  food_probability: number | null;
+  non_food_probability: number | null;
+  entropy_bits: number | null;
+  free_energy: number | null;
+  ood_distance: number | null;
+  is_ood: boolean;
+  user_message: string;
+  reason: string;
+  thresholds?: Record<string, number | null>;
 }
 
 export interface RSLCurvePoint {
@@ -217,28 +234,31 @@ export interface StorageObservationsResponse {
 
 export interface PredictionResponse {
   filename: string;
+  food_accepted?: boolean;
+  validation_status?: "accepted" | "rejected" | "uncertain" | "not_loaded";
+  food_validation?: FoodValidationInfo | null;
   models_trained: boolean;
   model_mode: string;
   warning_banner: string | null;
-  predicted_stage: number;
-  predicted_label: string;
+  predicted_stage: number | null;
+  predicted_label: string | null;
   fused_probabilities: Record<string, number>;
   individual_probabilities: Record<string, Record<string, number>>;
   individual_predicted_stages: Record<string, number>;
   model_outputs?: ModelOutputDetail[];
   entropies_bits: Record<string, number>;
-  fused_entropy_bits: number;
-  normalized_uncertainty?: number;
-  top_confidence: number;
+  fused_entropy_bits: number | null;
+  normalized_uncertainty?: number | null;
+  top_confidence: number | null;
   confidence_note?: string;
   review_required: boolean;
   review_reason: string;
   dynamic_weights: Record<string, number>;
-  equal_weight_prediction?: EqualWeightPrediction;
-  ensemble_comparison?: EnsembleComparison;
+  equal_weight_prediction?: EqualWeightPrediction | null;
+  ensemble_comparison?: EnsembleComparison | null;
   calibrated: boolean;
   temperatures: Record<string, number>;
-  p_spoil: number;
+  p_spoil: number | null;
   t_amb_celsius: number | null;
   rsl_hours: number | null;
   rsl_days?: number | null;
@@ -246,7 +266,7 @@ export interface PredictionResponse {
   rsl_disclosure: string | null;
   rsl_assumptions?: RSLAssumptions | null;
   rsl_warnings: string[];
-  gradcam_status: "ok" | "skipped" | "failed";
+  gradcam_status: "ok" | "skipped" | "failed" | "skipped_food_gate";
   heatmap_legend?: HeatmapLegend;
   faithfulness_metrics?: FaithfulnessCurveData | null;
   mc_dropout?: MCDropoutSummary | null;
@@ -264,7 +284,7 @@ export interface PredictionResponse {
 
 export interface BatchPredictionItem {
   filename: string;
-  status: "ok" | "error";
+  status: "ok" | "rejected" | "uncertain" | "error";
   error: string | null;
   prediction: PredictionResponse | null;
 }
@@ -275,6 +295,8 @@ export interface BatchPredictionResponse {
   batch_summary: {
     total_files: number;
     succeeded: number;
+    rejected_non_food_count?: number;
+    uncertain_count?: number;
     failed: number;
     review_required_count: number;
     stage_distribution: Record<string, number>;
@@ -282,6 +304,68 @@ export interface BatchPredictionResponse {
     mean_entropy_bits: number | null;
   };
   results: BatchPredictionItem[];
+}
+
+export interface FoodValidatorEvalResponse {
+  available: boolean;
+  message: string | null;
+  report: {
+    architecture: string;
+    best_epoch: number;
+    calibration: {
+      temperature: number;
+      ood_uncertain_distance: number;
+      ood_reject_distance: number;
+    };
+    held_out_test_evaluation: {
+      total_samples: number;
+      food_count: number;
+      non_food_count: number;
+      gate_accuracy: number;
+      roc_auc: number | null;
+      false_acceptance_rate_non_food: number;
+      food_metrics: {
+        precision: number;
+        recall: number;
+        f1_score: number;
+        support: number;
+        accepted: number;
+        uncertain: number;
+        rejected: number;
+      };
+      non_food_metrics: {
+        precision: number;
+        recall: number;
+        f1_score: number;
+        support: number;
+        accepted_false_accept: number;
+        uncertain: number;
+        rejected_correctly: number;
+      };
+      per_domain?: Record<
+        string,
+        {
+          count: number;
+          true_label: string;
+          accepted_count: number;
+          rejected_count: number;
+          uncertain_count: number;
+          acceptance_rate: number;
+          false_acceptance_rate: number | null;
+          mean_p_food: number;
+        }
+      >;
+    };
+    unseen_fruq_test_evaluation?: {
+      total_samples: number;
+      food_metrics: {
+        recall: number;
+        accepted: number;
+        uncertain: number;
+        rejected: number;
+      };
+    } | null;
+  } | null;
 }
 
 export interface RSLSimulateResponse {

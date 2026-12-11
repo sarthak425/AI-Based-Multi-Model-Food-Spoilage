@@ -48,9 +48,9 @@ export function downloadHistoryCsv(entries: PredictionHistoryEntry[]): void {
         esc(p.predicted_stage),
         esc(p.predicted_label),
         esc(p.equal_weight_prediction?.predicted_stage ?? ""),
-        esc((p.top_confidence * 100).toFixed(2)),
-        esc(p.fused_entropy_bits.toFixed(4)),
-        esc(((p.normalized_uncertainty ?? p.fused_entropy_bits / 2.0) * 100).toFixed(2)),
+        esc(((p.top_confidence ?? 0) * 100).toFixed(2)),
+        esc((p.fused_entropy_bits ?? 0).toFixed(4)),
+        esc(((p.normalized_uncertainty ?? (p.fused_entropy_bits ?? 0) / 2.0) * 100).toFixed(2)),
         esc(p.review_required),
         esc(p.rsl_assumptions?.food_category ?? "generic"),
         esc(p.t_amb_celsius !== null ? p.t_amb_celsius.toFixed(1) : ""),
@@ -258,9 +258,9 @@ export function HistoryPage({ onHistoryChanged }: HistoryPageProps) {
                       <td>
                         <span className={`stage-badge stage-${p.predicted_stage}`}>Stage {p.predicted_stage}</span>
                       </td>
-                      <td className="mono">{(p.top_confidence * 100).toFixed(1)}%</td>
+                      <td className="mono">{((p.top_confidence ?? 0) * 100).toFixed(1)}%</td>
                       <td className="mono">
-                        {p.fused_entropy_bits.toFixed(3)}b
+                        {(p.fused_entropy_bits ?? 0).toFixed(3)}b
                         {p.review_required ? " (Review)" : ""}
                       </td>
                       <td className="mono">

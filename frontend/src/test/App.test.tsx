@@ -460,6 +460,30 @@ describe("SpoilSense React App", () => {
       if (url.endsWith("/api/health")) return mockJsonResponse(HEALTH_TRAINED);
       if (url.endsWith("/api/evaluation")) return mockJsonResponse(evalReportWithNewMetrics);
       if (url.endsWith("/api/evaluation/external")) return mockJsonResponse({ available: false, report: null, message: "None" });
+      if (url.endsWith("/api/evaluation/food-validator")) {
+        return mockJsonResponse({
+          available: true,
+          message: null,
+          report: {
+            architecture: "mobilenet_v3_small",
+            best_epoch: 5,
+            calibration: { temperature: 1.1, ood_uncertain_distance: 0.35, ood_reject_distance: 0.7 },
+            held_out_test_evaluation: {
+              total_samples: 400,
+              food_count: 200,
+              non_food_count: 200,
+              gate_accuracy: 0.985,
+              roc_auc: 0.996,
+              false_acceptance_rate_non_food: 0.01,
+              food_metrics: { precision: 0.99, recall: 0.98, f1_score: 0.985, support: 200, accepted: 196, uncertain: 3, rejected: 1 },
+              non_food_metrics: { precision: 0.98, recall: 0.99, f1_score: 0.985, support: 200, accepted_false_accept: 2, uncertain: 4, rejected_correctly: 194 },
+              per_domain: {
+                doc_book_page: { count: 50, true_label: "non_food", accepted_count: 0, rejected_count: 49, uncertain_count: 1, acceptance_rate: 0, false_acceptance_rate: 0.0, mean_p_food: 0.02 },
+              },
+            },
+          },
+        });
+      }
       if (url.endsWith("/api/chat/status")) {
         return mockJsonResponse({
           ollama: { reachable: false, base_url: "http://127.0.0.1:11434", models: [], error: "offline" },
@@ -525,5 +549,156 @@ describe("SpoilSense React App", () => {
     expect(screen.getAllByText(/57\.00%/).length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText(/89\.5/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Monte Carlo Dropout Epistemic Diagnostics/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/Food vs\. Non-Food Gate Evaluation/i)).toBeInTheDocument());
+    expect(screen.getByText(/doc_book_page/i)).toBeInTheDocument();
+  });
+
+  it("rejects non-food uploads and mixed batch items without saving history or PDF reports", async () => {
+    const rejectedPayload = {
+      filename: "book_page.png",
+      food_accepted: false,
+      validation_status: "rejected",
+      food_validation: {
+        validation_status: "rejected",
+        accepted: false,
+        predicted_category: "non_food",
+        food_probability: 0.03,
+        non_food_probability: 0.97,
+        entropy_bits: 0.19,
+        free_energy: -2.1,
+        ood_distance: 0.88,
+        is_ood: true,
+        user_message: "Invalid image. Please upload or capture an image containing food.",
+        reason: "Non-food visual content detected (food confidence=3.0% < 38% gate threshold).",
+      },
+      models_trained: true,
+      model_mode: "trained_checkpoints",
+      warning_banner: null,
+      predicted_stage: null,
+      predicted_label: null,
+      fused_probabilities: {},
+      individual_probabilities: {},
+      individual_predicted_stages: {},
+      entropies_bits: {},
+      fused_entropy_bits: null,
+      normalized_uncertainty: null,
+      top_confidence: null,
+      review_required: false,
+      review_reason: "Non-food visual content detected.",
+      dynamic_weights: {},
+      calibrated: true,
+      temperatures: {},
+      p_spoil: null,
+      t_amb_celsius: null,
+      rsl_hours: null,
+      rsl_days: null,
+      rsl_validation_status: "heuristic_unvalidated",
+      rsl_disclosure: null,
+      rsl_warnings: [],
+      gradcam_status: "skipped_food_gate",
+      safety_disclaimer: "Appearance-Only Decision Support.",
+      rsl_curve: [],
+      visualizations: { input_rgb: "data:image/png;base64,AAA", overlays_by_model: {}, ensemble_overlay: null },
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return mockJsonResponse({ ...HEALTH_TRAINED, food_validator_loaded: true });
+      if (url.endsWith("/api/evaluation")) return mockJsonResponse({ available: false, report: null, message: "None" });
+      if (url.endsWith("/api/chat/status")) {
+        return mockJsonResponse({
+          ollama: { reachable: false, base_url: "http://127.0.0.1:11434", models: [], error: "offline" },
+          default_model: "llama3.1:8b",
+          fallback_mode: "deterministic_grounded_fallback",
+        });
+      }
+      if (url.endsWith("/api/predict")) return mockJsonResponse(rejectedPayload);
+      if (url.endsWith("/api/predict/batch")) {
+        return mockJsonResponse({
+          models_trained: true,
+          model_mode: "trained_checkpoints",
+          batch_summary: {
+            total_files: 2,
+            succeeded: 1,
+            rejected_non_food_count: 1,
+            uncertain_count: 0,
+            failed: 0,
+            review_required_count: 1,
+            stage_distribution: { "Consume Soon (50-79%)": 1 },
+            mean_confidence: 0.44,
+            mean_entropy_bits: 1.79,
+          },
+          results: [
+            { filename: "banana.png", status: "ok", error: null, prediction: PREDICT_NO_TEMP },
+            { filename: "book_page.png", status: "rejected", error: "Invalid image. Please upload or capture an image containing food.", prediction: rejectedPayload },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByText(/Food vs\. Non-Food \+ OOD Validator Active/i)).toBeInTheDocument());
+
+    const fileInput = container.querySelector("#food-image-input") as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [new File(["doc"], "book_page.png", { type: "image/png" })] } });
+    fireEvent.click(screen.getByRole("button", { name: /Analyze Freshness Stage/i }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Invalid image\. Please upload or capture an image containing food\./i)).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/Food Validation: REJECTED — Non-Food Image/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Download PDF Report/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^History$/i })).toBeInTheDocument();
+    expect(window.localStorage.getItem("spoilsense_prediction_history_v020")).toBeNull();
+    expect(() => buildPredictionPdfDocument(rejectedPayload as never)).toThrow();
+
+    // Clear rejected upload via CTA button, then test Webcam Capture -> non-food rejection
+    fireEvent.click(screen.getByRole("button", { name: /Upload or Capture a Food Image/i }));
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({
+          getTracks: () => [{ stop: vi.fn() }],
+        }),
+      },
+    });
+    const origGetCtx = HTMLCanvasElement.prototype.getContext;
+    const origToBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({ drawImage: vi.fn() }) as never;
+    HTMLCanvasElement.prototype.toBlob = ((cb: BlobCallback) => {
+      cb(new Blob(["cam-png"], { type: "image/png" }));
+    }) as never;
+
+    try {
+      fireEvent.click(screen.getByRole("tab", { name: /Webcam Capture/i }));
+      await waitFor(() => expect(screen.getByLabelText(/Live webcam preview/i)).toBeInTheDocument());
+      const videoEl = screen.getByLabelText(/Live webcam preview/i) as HTMLVideoElement;
+      Object.defineProperty(videoEl, "videoWidth", { value: 320, configurable: true });
+      Object.defineProperty(videoEl, "videoHeight", { value: 240, configurable: true });
+      fireEvent.click(screen.getByRole("button", { name: /Capture Frame/i }));
+      await waitFor(() => expect(screen.getByRole("button", { name: /Analyze Freshness Stage/i })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: /Analyze Freshness Stage/i }));
+      await waitFor(() =>
+        expect(screen.getByText(/Food Validation: REJECTED — Non-Food Image/i)).toBeInTheDocument(),
+      );
+      expect(window.localStorage.getItem("spoilsense_prediction_history_v020")).toBeNull();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetCtx;
+      HTMLCanvasElement.prototype.toBlob = origToBlob;
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: /^Batch$/i }));
+    const batchInput = container.querySelector("#batch-file-input") as HTMLInputElement;
+    fireEvent.change(batchInput, {
+      target: {
+        files: [
+          new File(["a"], "banana.png", { type: "image/png" }),
+          new File(["b"], "book_page.png", { type: "image/png" }),
+        ],
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Run Batch Ensemble Analysis/i }));
+    await waitFor(() => expect(screen.getAllByText(/Rejected \(Non-Food\)/i).length).toBeGreaterThanOrEqual(2));
   });
 });

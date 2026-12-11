@@ -98,3 +98,13 @@ evaluation:
   ece_bins: 15
   latency_warmup_runs: 10
   latency_timed_runs: 50
+
+food_validation:
+  enabled: true
+  checkpoint_path: "outputs/food_validator/best_food_validator.pt"
+  food_accept_threshold: 0.72
+  food_reject_threshold: 0.38
+  uncertain_entropy_threshold: 0.78
+  ood_uncertain_distance: null # Derived automatically from validation food embeddings when trained
+  ood_reject_distance: null
+  dropout: 0.25

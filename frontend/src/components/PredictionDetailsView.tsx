@@ -155,10 +155,13 @@ export function PredictionDetailsView({
     }
   };
 
+  const fusedEnt = result.fused_entropy_bits ?? 0;
+  const topConf = result.top_confidence ?? 0;
+  const spoilProb = result.p_spoil ?? 0;
   const normUncPct =
-    result.normalized_uncertainty !== undefined
+    result.normalized_uncertainty !== undefined && result.normalized_uncertainty !== null
       ? result.normalized_uncertainty * 100
-      : (result.fused_entropy_bits / 2.0) * 100;
+      : (fusedEnt / 2.0) * 100;
 
   const modelKeys = Object.keys(result.dynamic_weights);
 
@@ -253,14 +256,14 @@ export function PredictionDetailsView({
         <div className="kpi-grid-4">
           <div className="kpi-box">
             <div className="kpi-label">Ensemble Confidence</div>
-            <div className="kpi-value">{(result.top_confidence * 100).toFixed(1)}%</div>
+            <div className="kpi-value">{(topConf * 100).toFixed(1)}%</div>
             <div style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
               {result.calibrated ? "Calibrated softmax" : "Uncalibrated softmax"}
             </div>
           </div>
           <div className="kpi-box">
             <div className="kpi-label">Shannon Entropy</div>
-            <div className="kpi-value">{result.fused_entropy_bits.toFixed(3)} b</div>
+            <div className="kpi-value">{fusedEnt.toFixed(3)} b</div>
             <div style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
               Range: 0.000 – 2.000 bits
             </div>
@@ -274,7 +277,7 @@ export function PredictionDetailsView({
           </div>
           <div className="kpi-box">
             <div className="kpi-label">Spoilage Prob (P2+P3)</div>
-            <div className="kpi-value">{(result.p_spoil * 100).toFixed(1)}%</div>
+            <div className="kpi-value">{(spoilProb * 100).toFixed(1)}%</div>
             <div style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
               Early + Spoiled sum
             </div>

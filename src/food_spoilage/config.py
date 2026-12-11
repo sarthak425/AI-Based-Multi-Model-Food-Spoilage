@@ -128,6 +128,18 @@ class EvaluationConfig:
 
 
 @dataclass
+class FoodValidationConfig:
+    enabled: bool = True
+    checkpoint_path: str = "outputs/food_validator/best_food_validator.pt"
+    food_accept_threshold: float = 0.72
+    food_reject_threshold: float = 0.38
+    uncertain_entropy_threshold: float = 0.78
+    ood_uncertain_distance: float | None = None
+    ood_reject_distance: float | None = None
+    dropout: float = 0.25
+
+
+@dataclass
 class AppConfig:
     project: ProjectConfig = field(default_factory=ProjectConfig)
     data: DataConfig = field(default_factory=DataConfig)
@@ -137,6 +149,7 @@ class AppConfig:
     explainability: ExplainabilityConfig = field(default_factory=ExplainabilityConfig)
     shelf_life: ShelfLifeConfig = field(default_factory=ShelfLifeConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
+    food_validation: FoodValidationConfig = field(default_factory=FoodValidationConfig)
 
 
 def _merge_dataclass(cls: type[Any], raw: dict[str, Any] | None) -> Any:
@@ -248,6 +261,14 @@ def validate_config(cfg: AppConfig) -> None:
         raise ConfigurationError(
             f"Invalid shelf_life.validation_status: {cfg.shelf_life.validation_status}"
         )
+    if not (0.0 < cfg.food_validation.food_reject_threshold <= cfg.food_validation.food_accept_threshold < 1.0):
+        raise ConfigurationError(
+            "food_validation thresholds must satisfy 0 < food_reject_threshold <= food_accept_threshold < 1."
+        )
+    if not (0.0 < cfg.food_validation.uncertain_entropy_threshold <= 1.0):
+        raise ConfigurationError("food_validation.uncertain_entropy_threshold must lie in (0, 1].")
+    if not (0.0 <= cfg.food_validation.dropout < 1.0):
+        raise ConfigurationError("food_validation.dropout must lie in [0, 1).")
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
@@ -281,6 +302,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         explainability=_merge_dataclass(ExplainabilityConfig, raw.get("explainability")),
         shelf_life=_merge_dataclass(ShelfLifeConfig, raw.get("shelf_life")),
         evaluation=_merge_dataclass(EvaluationConfig, raw.get("evaluation")),
+        food_validation=_merge_dataclass(FoodValidationConfig, raw.get("food_validation")),
     )
     validate_config(cfg)
     return cfg

@@ -9,6 +9,14 @@
 ```text
 [Webcam Capture or File Upload] (224x224 RGB, ImageNet Norm)
         │
+        ▼
+  Image Quality Inspection (blur, dark, glare, resolution — non-blocking)
+        │
+        ▼
+  Food vs. Non-Food + OOD Gate (MobileNetV3-Small + 24 Food Prototypes)
+        ├──► Non-Food / Uncertain ──► REJECT / HOLD (No stage, no Grad-CAM++, no history/PDF)
+        ▼
+  Accepted Food ──► Parallel 3-CNN Backbones
         ├──► EfficientNetB0 (Dropout 0.35 → 4-stage logits)
         ├──► MobileNetV2    (Dropout 0.35 → 4-stage logits)
         └──► DenseNet121    (Dropout 0.35 → 4-stage logits)
@@ -38,6 +46,7 @@ Grad-CAM++ Attribution               [Optional Manual T_amb (°C)]
 | Research Component | Specification | Implementation Location | Safeguards & Design Notes |
 |---|---|---|---|
 | **Canonical Stage Order** | Stages 0–3 (`Fresh`, `Consume Soon`, `Early Spoilage`, `Spoiled`) | `src/food_spoilage/constants.py` | Shared identically across datasets, config, checkpoints, FastAPI `/api/health`, and React UI. |
+| **Food Gate & OOD Rejection** | `MobileNetV3-Small` + temperature calibration + 24 normalized food prototypes | `src/food_spoilage/validation/food_gate.py`, `scripts/curate_food_validation_dataset.py`, `scripts/train_food_validator.py` | Separates real food from documents/books, electronics, clothes/shoes, furniture, people, animals, vehicles without filename/dimension checks; stops rejected/uncertain items before 3-CNN inference. |
 | **CNN Backbones** | `EfficientNetB0`, `MobileNetV2`, `DenseNet121` (`dropout=0.35`, 4 logits) | `src/food_spoilage/models/backbones.py`, `registry.py` | Non-inplace target feature activations (`SiLU`/`ReLU6`/`post_features_relu`) for safe Grad-CAM++ backward hooks; class names verified at checkpoint load. |
 | **Entropy & Fusion Math** | $H(P_i) = -\sum p_{ik}\log_2 p_{ik}$, $W_i \propto 1/(H(P_i)+10^{-6})$ | `src/food_spoilage/math_utils/information_theory.py`, `ensemble/fusion.py` | Strict `float32` arithmetic (`torch.xlogy`); prevents `float16` overflow on $1/\varepsilon = 10^6$. |
 | **Calibration, MC Dropout & McNemar** | Validation temperature scaling, clipped weights, MC Dropout (`MI = H - E[H]`), exact McNemar test | `src/food_spoilage/ensemble/calibration.py`, `mc_dropout.py` | Keeps BatchNorm frozen in `eval()` during stochastic Dropout passes; reports ECE/Brier/NLL and paired discordant p-values. |

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Activity, BarChart3, Cpu, FileCheck2, Flame, GitCompare, Globe, Layers, ShieldCheck } from "lucide-react";
-import { fetchExternalEvaluation } from "../services/api";
-import type { EvaluationResponse, HealthResponse, SystemEvalMetrics } from "../types/api";
+import { fetchExternalEvaluation, fetchFoodValidatorEvaluation } from "../services/api";
+import type { EvaluationResponse, FoodValidatorEvalResponse, HealthResponse, SystemEvalMetrics } from "../types/api";
 
 interface EvaluationPageProps {
   health: HealthResponse | null;
@@ -155,12 +155,18 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
   const systemKeys = report ? Object.keys(report.systems) : [];
   const [selectedCmSystem, setSelectedCmSystem] = useState<string>("calibrated_dynamic_ensemble");
   const [extEval, setExtEval] = useState<EvaluationResponse | null>(null);
+  const [foodGateEval, setFoodGateEval] = useState<FoodValidatorEvalResponse | null>(null);
 
   useEffect(() => {
     fetchExternalEvaluation()
       .then((res) => setExtEval(res))
       .catch(() => {
         // Optional external report
+      });
+    fetchFoodValidatorEvaluation()
+      .then((res) => setFoodGateEval(res))
+      .catch(() => {
+        // Optional food gate report
       });
   }, []);
 
@@ -704,6 +710,78 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
                       </div>
                     )}
                   </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Food vs Non-Food Gate Evaluation */}
+          {foodGateEval?.available && foodGateEval.report && (
+            <section className="card">
+              <h2 className="card-title">
+                <ShieldCheck size={18} />
+                Food vs. Non-Food Gate Evaluation ({foodGateEval.report.held_out_test_evaluation.total_samples} Held-Out Test Images)
+              </h2>
+              <div className="kpi-grid-4" style={{ marginBottom: "0.9rem" }}>
+                <div className="kpi-box">
+                  <div className="kpi-label">Gate Accuracy</div>
+                  <div className="kpi-value">
+                    {(foodGateEval.report.held_out_test_evaluation.gate_accuracy * 100).toFixed(2)}%
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Non-Food F1</div>
+                  <div className="kpi-value">
+                    {(foodGateEval.report.held_out_test_evaluation.non_food_metrics.f1_score * 100).toFixed(2)}%
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Non-Food FAR ↓</div>
+                  <div className="kpi-value">
+                    {(foodGateEval.report.held_out_test_evaluation.false_acceptance_rate_non_food * 100).toFixed(2)}%
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">ROC-AUC</div>
+                  <div className="kpi-value">
+                    {foodGateEval.report.held_out_test_evaluation.roc_auc !== null
+                      ? foodGateEval.report.held_out_test_evaluation.roc_auc.toFixed(4)
+                      : "—"}
+                  </div>
+                </div>
+              </div>
+              {foodGateEval.report.held_out_test_evaluation.per_domain && (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Domain</th>
+                        <th>True Label</th>
+                        <th>Count</th>
+                        <th>Accepted</th>
+                        <th>Rejected</th>
+                        <th>Uncertain</th>
+                        <th>Recall / FAR</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {Object.entries(foodGateEval.report.held_out_test_evaluation.per_domain).map(([dom, st]) => (
+                        <tr key={dom}>
+                          <td className="mono">{dom}</td>
+                          <td>{st.true_label}</td>
+                          <td className="mono">{st.count}</td>
+                          <td className="mono">{st.accepted_count}</td>
+                          <td className="mono">{st.rejected_count}</td>
+                          <td className="mono">{st.uncertain_count}</td>
+                          <td className="mono">
+                            {st.true_label === "non_food" && st.false_acceptance_rate !== null
+                              ? `FAR ${(st.false_acceptance_rate * 100).toFixed(2)}%`
+                              : `Recall ${(st.acceptance_rate * 100).toFixed(2)}%`}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </section>
