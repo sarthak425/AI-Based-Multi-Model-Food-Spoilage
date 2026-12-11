@@ -146,6 +146,16 @@ export function buildPredictionPdfDocument(
   doc.text(probWrapped, 14, y);
   y += probWrapped.length * 4.5 + 3;
 
+  if (prediction.mc_dropout) {
+    const mc = prediction.mc_dropout;
+    doc.text(
+      `MC Dropout Uncertainty (T=${mc.mc_samples}): Predictive Entropy ${mc.predictive_entropy_bits.toFixed(4)}b | Aleatoric ${mc.aleatoric_expected_entropy_bits.toFixed(4)}b | Epistemic MI ${mc.epistemic_mutual_information_bits.toFixed(4)}b`,
+      14,
+      y,
+    );
+    y += 5;
+  }
+
   if (prediction.rsl_hours !== null && prediction.t_amb_celsius !== null) {
     const days = prediction.rsl_days ?? prediction.rsl_hours / 24.0;
     doc.setFont("helvetica", "bold");

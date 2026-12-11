@@ -122,6 +122,13 @@ describe("SpoilSense React App", () => {
       const url = String(input);
       if (url.endsWith("/api/health")) return mockJsonResponse(HEALTH_TRAINED);
       if (url.endsWith("/api/evaluation")) return mockJsonResponse({ available: false, report: null, message: "No report yet." });
+      if (url.endsWith("/api/chat/status")) {
+        return mockJsonResponse({
+          ollama: { reachable: false, base_url: "http://127.0.0.1:11434", models: [], error: "offline" },
+          default_model: "llama3.1:8b",
+          fallback_mode: "deterministic_grounded_fallback",
+        });
+      }
       if (url.endsWith("/api/predict")) return mockJsonResponse(PREDICT_NO_TEMP);
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -162,6 +169,7 @@ describe("SpoilSense React App", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /History \(1\)/i }));
     await waitFor(() => expect(screen.getByText(/banana\.png/i)).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /Export History CSV/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Clear History/i }));
     fireEvent.click(screen.getByRole("button", { name: /Confirm Clear All/i }));
     await waitFor(() => expect(screen.getByText(/No Saved History Matches/i)).toBeInTheDocument());
@@ -195,6 +203,7 @@ describe("SpoilSense React App", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/health")) return mockJsonResponse(HEALTH_TRAINED);
+      if (url.endsWith("/api/evaluation/external")) return mockJsonResponse({ available: false, report: null, message: "No external" });
       return mockJsonResponse({ available: false, report: null, message: "Not run yet." });
     });
 
@@ -215,6 +224,13 @@ describe("SpoilSense React App", () => {
       const url = String(input);
       if (url.endsWith("/api/health")) return mockJsonResponse(HEALTH_TRAINED);
       if (url.endsWith("/api/evaluation")) return mockJsonResponse({ available: false, report: null, message: "None" });
+      if (url.endsWith("/api/chat/status")) {
+        return mockJsonResponse({
+          ollama: { reachable: false, base_url: "http://127.0.0.1:11434", models: [], error: "offline" },
+          default_model: "llama3.1:8b",
+          fallback_mode: "deterministic_grounded_fallback",
+        });
+      }
       if (url.endsWith("/api/predict/batch")) {
         return mockJsonResponse({
           models_trained: true,
@@ -309,6 +325,25 @@ describe("SpoilSense React App", () => {
           record: { image_id: "abc123", review_status: "approved", reviewed_stage_label: 1 },
         });
       }
+      if (url.endsWith("/api/rsl/observations")) {
+        return mockJsonResponse({
+          records: [],
+          summary: {
+            total_records: 0,
+            categories: {},
+            heuristic_validation: null,
+            validation_status: "heuristic_unvalidated",
+          },
+          regressor: null,
+        });
+      }
+      if (url.endsWith("/api/rsl/train-regressor")) {
+        return mockJsonResponse({
+          trained: false,
+          validation_status: "insufficient_ground_truth_data",
+          message: "Need at least 15 genuine observations.",
+        });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -329,5 +364,166 @@ describe("SpoilSense React App", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /Approve Original/i })).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: /Approve Original/i }));
     await waitFor(() => expect(screen.getByText(/Saved approved label Stage 1/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Train Empirical Regressor/i }));
+    await waitFor(() => expect(screen.getByText(/Need at least 15 genuine observations/i)).toBeInTheDocument());
+  });
+
+  it("supports MC Dropout diagnostics, Defect Localization IoU/Dice, and Weighted-F1/Memory Eval charts", async () => {
+    const mcPred = {
+      ...PREDICT_NO_TEMP,
+      mc_dropout: {
+        mc_samples: 10,
+        predictive_entropy_bits: 1.78,
+        aleatoric_expected_entropy_bits: 1.62,
+        epistemic_mutual_information_bits: 0.16,
+        mean_prob_std: 0.042,
+        per_model_mutual_information_bits: { efficientnet_b0: 0.12, mobilenet_v2: 0.14, densenet121: 0.11 },
+        mc_fused_probabilities: PREDICT_NO_TEMP.fused_probabilities,
+      },
+    };
+    const evalReportWithNewMetrics = {
+      available: true,
+      message: null,
+      report: {
+        environment: { selected_device: "cuda" },
+        systems: {
+          calibrated_dynamic_ensemble: {
+            accuracy: 0.6667,
+            macro_precision: 0.3521,
+            macro_recall: 0.5,
+            macro_f1: 0.395,
+            weighted_f1: 0.57,
+            roc_auc_macro_ovr: 0.8875,
+            confusion_matrix: [[201, 0, 0, 0], [145, 0, 0, 0], [146, 0, 0, 0], [0, 0, 0, 381]],
+            per_class: {},
+            calibration: { ece: 0.2295, brier_score: 0.5457, nll: 1.1255 },
+          },
+        },
+        uncertainty_diagnostics: {
+          num_samples: 873,
+          disagreement_rate: 0.0057,
+          dominant_lowest_entropy_wrong_rate_on_disagreement: 0.0,
+          mean_entropy_per_model: { densenet121: 0.18 },
+          mean_dynamic_weight_per_model: { densenet121: 0.44 },
+          equal_vs_dynamic_comparison: {
+            agreement_rate: 1.0,
+            dynamic_only_correct: 0,
+            equal_only_correct: 0,
+            dynamic_accuracy: 0.6667,
+            equal_accuracy: 0.6667,
+            dynamic_macro_f1: 0.395,
+            equal_macro_f1: 0.395,
+            mcnemar_equal_vs_dynamic: {
+              n_samples: 873,
+              both_correct: 582,
+              only_a_correct: 0,
+              only_b_correct: 0,
+              both_wrong: 291,
+              discordant_pairs: 0,
+              chi2_continuity_corrected: 0,
+              exact_p_value: 1.0,
+              significant_at_0_05: false,
+            },
+          },
+        },
+        mc_dropout_analysis: {
+          mc_samples: 10,
+          num_samples: 873,
+          accuracy: 0.6667,
+          calibration: { ece: 0.22, brier_score: 0.54, nll: 1.11 },
+          mean_predictive_entropy_bits: 0.48,
+          mean_expected_entropy_bits: 0.44,
+          mean_mutual_information_bits: 0.04,
+          mean_mi_correct: 0.02,
+          mean_mi_incorrect: 0.08,
+        },
+        benchmarks_batch1: {
+          device: "cuda",
+          batch_size: 1,
+          parameters: {},
+          latency_ms: { ensemble_no_gradcam: { mean_ms: 53.4, median_ms: 50.2, p95_ms: 70.2 } },
+          memory_mb: {
+            ensemble_no_gradcam: {
+              process_rss_mb: 512,
+              cpu_tracemalloc_peak_mb: 1.25,
+              cuda_baseline_allocated_mb: 64,
+              cuda_peak_allocated_mb: 89.5,
+              cuda_peak_reserved_mb: 128.0,
+            },
+          },
+        },
+      },
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/health")) return mockJsonResponse(HEALTH_TRAINED);
+      if (url.endsWith("/api/evaluation")) return mockJsonResponse(evalReportWithNewMetrics);
+      if (url.endsWith("/api/evaluation/external")) return mockJsonResponse({ available: false, report: null, message: "None" });
+      if (url.endsWith("/api/chat/status")) {
+        return mockJsonResponse({
+          ollama: { reachable: false, base_url: "http://127.0.0.1:11434", models: [], error: "offline" },
+          default_model: "llama3.1:8b",
+          fallback_mode: "deterministic_grounded_fallback",
+        });
+      }
+      if (url.endsWith("/api/chat")) {
+        return mockJsonResponse({
+          source: "deterministic_grounded_fallback",
+          ollama_reachable: false,
+          model: null,
+          reply: "Grounded explanation: Stage 1 entropy 1.79 bits triggers manual review.",
+          notice: "Offline grounded fallback active.",
+        });
+      }
+      if (url.endsWith("/api/predict")) return mockJsonResponse(mcPred);
+      if (url.endsWith("/api/localization/evaluate")) {
+        return mockJsonResponse({
+          filename: "banana.png",
+          saved_annotation: false,
+          predicted_stage: 1,
+          threshold: 0.5,
+          ensemble_localization: {
+            threshold: 0.5,
+            iou: 0.421,
+            dice: 0.593,
+            pointing_game_hit: true,
+            peak_yx: [100, 110],
+            energy_inside_mask_ratio: 0.64,
+            gt_defect_area_ratio: 0.36,
+            best_sweep_threshold: 0.4,
+            best_iou: 0.45,
+            best_dice: 0.62,
+            threshold_sweep: [],
+            disclaimer: "Explanation overlap only",
+          },
+          per_model_localization: {},
+          disclaimer: "Explanation overlap only",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByText(/Trained Models/i)).toBeInTheDocument());
+    fireEvent.click(container.querySelector("#mc-dropout-toggle") as HTMLInputElement);
+    const fileInput = container.querySelector("#food-image-input") as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [new File(["a"], "banana.png", { type: "image/png" })] } });
+    fireEvent.click(screen.getByRole("button", { name: /Analyze Freshness Stage/i }));
+
+    await waitFor(() => expect(screen.getByText(/Epistemic Mutual Info/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Explain confidence vs\. Shannon uncertainty/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Grounded explanation: Stage 1 entropy 1\.79 bits triggers manual review\./i)).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Compute IoU & Dice/i }));
+    await waitFor(() => expect(screen.getByText("0.421")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /Evaluation & Models/i }));
+    await waitFor(() => expect(screen.getByRole("columnheader", { name: /Weighted F1/i })).toBeInTheDocument());
+    expect(screen.getAllByText(/Weighted F1/i).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/57\.00%/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/89\.5/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Monte Carlo Dropout Epistemic Diagnostics/i)).toBeInTheDocument();
   });
 });

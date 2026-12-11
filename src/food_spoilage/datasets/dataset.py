@@ -7,7 +7,7 @@ from typing import Callable
 
 import torch
 import pandas as pd
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from food_spoilage.config import AppConfig
 from food_spoilage.datasets.labeling import validate_stage_label
@@ -90,8 +90,24 @@ def create_dataloaders(
         "worker_init_fn": seed_worker,
     }
 
+    if cfg.training.use_weighted_sampler:
+        cls_counts = {c: train_ds.labels.count(c) for c in set(train_ds.labels)}
+        sample_weights = torch.tensor(
+            [1.0 / max(cls_counts[int(lbl)], 1) for lbl in train_ds.labels],
+            dtype=torch.double,
+        )
+        sampler = WeightedRandomSampler(
+            weights=sample_weights,
+            num_samples=len(train_ds),
+            replacement=True,
+            generator=generator,
+        )
+        train_loader = DataLoader(train_ds, sampler=sampler, shuffle=False, **common_kwargs)
+    else:
+        train_loader = DataLoader(train_ds, shuffle=True, generator=generator, **common_kwargs)
+
     return {
-        "train": DataLoader(train_ds, shuffle=True, generator=generator, **common_kwargs),
+        "train": train_loader,
         "val": DataLoader(val_ds, shuffle=False, **common_kwargs),
         "test": DataLoader(test_ds, shuffle=False, **common_kwargs),
     }

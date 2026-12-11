@@ -64,3 +64,21 @@ def test_invalid_yaml_configs_raise(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigurationError):
         load_config(bad_backbone)
+
+    bad_smooth = tmp_path / "bad_smooth.yaml"
+    bad_smooth.write_text(
+        "training:\n  class_weighting: sqrt_inverse\n  label_smoothing: 1.2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError):
+        load_config(bad_smooth)
+
+    good_sqrt = tmp_path / "good_sqrt.yaml"
+    good_sqrt.write_text(
+        "training:\n  class_weighting: sqrt_inverse\n  label_smoothing: 0.05\n  use_weighted_sampler: true\n",
+        encoding="utf-8",
+    )
+    loaded_sqrt = load_config(good_sqrt)
+    assert loaded_sqrt.training.class_weighting == "sqrt_inverse"
+    assert loaded_sqrt.training.label_smoothing == pytest.approx(0.05)
+    assert loaded_sqrt.training.use_weighted_sampler is True

@@ -36,6 +36,8 @@ Classifies an uploaded or webcam-captured RGB image (`multipart/form-data`).
 - `t_amb` (optional `float`): Manual ambient storage temperature in `°C`. **Omit for pure visual classification without shelf-life calculation.**
 - `explain` (optional `bool`, default `true`): Whether to generate Grad-CAM++ overlays and colormap heatmaps.
 - `faithfulness` (optional `bool`, default `false`): Whether to compute progressive Deletion and Insertion AUC curves for the dynamic ensemble heatmap (`8` masking steps).
+- `mc_samples` (optional `int`, default `0`): When `>= 2` (up to `50`), performs Monte Carlo Dropout forward passes (BatchNorm frozen in `eval()`) to populate `mc_dropout` (`epistemic_mutual_information_bits`, `aleatoric_expected_entropy_bits`, `mean_prob_std`).
+- `food_category` (optional `str`, default `"generic"`): Heuristic category baseline (`generic`, `strawberry`, `leafy_greens`, `banana`, `tomato`, `cucumber`, `bell_pepper`, `apple`, `citrus`, `potato`).
 
 **Response Highlights:**
 - Individual model predictions, probabilities, confidences, entropies, and dynamic weights (`W_i`).
@@ -77,6 +79,7 @@ Processes multiple uploaded RGB images (`multipart/form-data`, up to `50` files 
 - `files` (required `list[UploadFile]`): Up to `50` images.
 - `t_amb` (optional `float`): Shared manual ambient temperature in `°C` (`null` disables RSL).
 - `explain` (optional `bool`, default `false`): Whether to include Grad-CAM++ overlays per item.
+- `food_category` (optional `str`, default `"generic"`): Shared heuristic food-category profile when `t_amb` is set.
 
 **Response:** Returns `models_trained`, `model_mode`, `batch_summary` (`total_files`, `succeeded`, `failed`, `review_required_count`, `stage_distribution`, `mean_confidence`, `mean_entropy_bits`), and per-file `results`.
 
@@ -90,15 +93,24 @@ Recomputes the exact $Q_{10}$ shelf-life curve for a given `[p0, p1, p2, p3]` pr
 ```json
 {
   "fused_probs": [0.85, 0.10, 0.03, 0.02],
-  "t_amb_celsius": 22.0
+  "t_amb_celsius": 22.0,
+  "food_category": "generic"
 }
 ```
 
+### Extended Food-Category & Storage Observation Endpoints
+- `GET /api/rsl/profiles`: Lists configurable food-specific $Q_{10}$ heuristic starting profiles (`heuristic_category_prior` unless validated).
+- `GET /api/rsl/observations`: Returns logged longitudinal storage observations (`storage_observations.json`) plus honest `MAE` / `RMSE` metrics vs. observed hours and regressor state.
+- `POST /api/rsl/observations`: Validates and appends a real longitudinal storage endpoint observation (`specimen_id`, `food_category`, `predicted_stage`, `p_spoil`, `storage_temp_celsius`, `observed_remaining_hours`, `endpoint_definition`).
+- `POST /api/rsl/train-regressor`: Trains & 5-fold cross-validates an empirical Ridge regression calibrator (`MAE`, `RMSE`, `R²`) **only** when `>= 15` real observed records exist (`trained: false` otherwise).
+
 ---
 
-## 5. `GET /api/evaluation`
+## 5. `GET /api/evaluation` & `GET /api/evaluation/external`
 
-Returns the persisted held-out test evaluation report (`available: true`) or `available: false` when `evaluation_report.json` has not been generated yet. Includes per-backbone & ensemble metrics, calibration metrics (`ECE`, `Brier`, `NLL`), equal-vs-dynamic comparison, robustness stress tests, CPU vs CUDA latency, and Grad-CAM++ faithfulness summaries.
+`GET /api/evaluation` returns the persisted held-out test evaluation report (`available: true`) including `weighted_f1`, calibration metrics (`ECE`, `Brier`, `NLL`), equal-vs-dynamic McNemar exact p-value, MC Dropout decomposition, OOD separation AUROCs (`Fused Entropy`, `Free Energy`, `MC MI`), perturbation robustness, CPU/CUDA latency + memory usage (`MB`), and Grad-CAM++ faithfulness curves.
+
+`GET /api/evaluation/external` returns isolated cross-dataset evaluation (`outputs/evaluation/external/external_evaluation_report.json`) when generated via `scripts/evaluate_external.py`.
 
 ---
 
@@ -114,3 +126,18 @@ Aggregates genuine dataset provenance and split counts from `data/manifests/data
 - `GET /api/review-queue/image/{image_id}`: Streams the image asset by ID without exposing local disk paths.
 - `POST /api/review-queue/review`: Accepts JSON `{ "image_id", "reviewed_stage_label", "reviewer_id", "review_notes" }` (`0..3`), appending audit history non-destructively to `data/manifests/manual_reviews.json` and `.csv` while leaving `splits.csv` untouched.
 - `GET /api/review-queue/export?format=json|csv`: Downloads the manual review audit ledger as `manual_review_audit.json` or `manual_review_audit.csv`.
+
+---
+
+## 8. Defect Localization Annotation & IoU / Dice Evaluation Endpoints
+
+- `GET /api/localization/annotations`: Lists saved manual bounding-box defect annotations (`data/manifests/defect_annotations.json`).
+- `POST /api/localization/annotations`: Saves validated normalized/pixel defect bounding boxes (`DefectAnnotationRequest`).
+- `POST /api/localization/evaluate`: Evaluates uploaded image + `boxes_json` (`[[x1, y1, x2, y2]]`) against per-backbone and dynamic-ensemble Grad-CAM++ maps, returning `IoU`, `Dice`, `Pointing Game Hit`, `Energy Inside Mask Ratio`, multi-threshold sweep (`0.3..0.7`), and explicit non-segmentation disclaimer.
+
+---
+
+## 9. Grounded AI Explanation Chatbot Endpoints (`Phase 8`)
+
+- `GET /api/chat/status`: Checks whether a local Ollama daemon (`http://127.0.0.1:11434/api/tags`) is reachable, lists available pulled models, and reports the active default model (`llama3.1:8b` or first available pulled model) plus `fallback_mode: "deterministic_grounded_fallback"`.
+- `POST /api/chat`: Accepts `ChatAssistantRequest` (`question`, optional `prediction_payload`, `history`, `model_name`, `use_ollama`). Extracts verified backend numeric fields and limitations (`extract_grounded_facts`), queries local Ollama at low temperature (`0.1`) when reachable, or falls back deterministically to `build_deterministic_grounded_reply` so no predictions, probabilities, or unsafe guarantees are ever invented. Returns HTTP `422` if `question` is empty/whitespace.

@@ -74,8 +74,9 @@ def _build_optimizer(model: SpoilageBackbone, cfg: AppConfig) -> torch.optim.Ada
 def compute_balanced_class_weights(
     labels: list[int] | tuple[int, ...],
     num_classes: int = 4,
+    mode: str = "inverse_frequency",
 ) -> torch.Tensor:
-    """Compute inverse-frequency balanced class weights N / (C * count_c), normalized to mean 1.0."""
+    """Compute balanced class weights (`inverse_frequency` or dampened `sqrt_inverse`), mean=1.0."""
     counts = [0] * num_classes
     for lbl in labels:
         idx = int(lbl)
@@ -86,6 +87,8 @@ def compute_balanced_class_weights(
         (total / (num_classes * c)) if c > 0 else 1.0
         for c in counts
     ]
+    if mode == "sqrt_inverse":
+        raw = [float(w ** 0.5) for w in raw]
     mean_w = sum(raw) / max(len(raw), 1)
     normed = [w / max(mean_w, 1e-8) for w in raw]
     return torch.tensor(normed, dtype=torch.float32)
@@ -188,23 +191,29 @@ class BackboneTrainer:
         """Execute training loop with reproducible provenance saving and early stopping."""
         set_seed(self.cfg.project.seed, deterministic=self.cfg.project.deterministic)
 
-        if (
-            self.cfg.training.class_weighting == "inverse_frequency"
-            and hasattr(train_loader.dataset, "labels")
-        ):
+        cw_mode = self.cfg.training.class_weighting
+        if cw_mode in ("inverse_frequency", "sqrt_inverse") and hasattr(train_loader.dataset, "labels"):
             weights_t = compute_balanced_class_weights(
                 list(train_loader.dataset.labels),
                 num_classes=self.cfg.data.num_classes,
+                mode=cw_mode,
             )
             self.class_weights_list = [float(x) for x in weights_t.tolist()]
-            self.criterion = nn.CrossEntropyLoss(weight=weights_t.to(self.device))
+            self.criterion = nn.CrossEntropyLoss(
+                weight=weights_t.to(self.device),
+                label_smoothing=float(self.cfg.training.label_smoothing),
+            )
             self.logger.info(
-                "Using inverse_frequency class weights: %s",
+                "Using %s class weights (label_smoothing=%.3f): %s",
+                cw_mode,
+                self.cfg.training.label_smoothing,
                 [round(w, 4) for w in self.class_weights_list],
             )
         else:
             self.class_weights_list = None
-            self.criterion = nn.CrossEntropyLoss()
+            self.criterion = nn.CrossEntropyLoss(
+                label_smoothing=float(self.cfg.training.label_smoothing),
+            )
 
         run_meta = {
             "environment": get_environment_metadata(self.device),

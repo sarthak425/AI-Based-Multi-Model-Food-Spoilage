@@ -10,6 +10,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
+import { AssistantPanel } from "../components/AssistantPanel";
 import { PredictionDetailsView } from "../components/PredictionDetailsView";
 import { predictSpoilage, simulateRsl } from "../services/api";
 import type { HealthResponse, PredictionResponse } from "../types/api";
@@ -31,6 +32,19 @@ const TEMP_PRESETS = [
   { label: "32°C Warm", value: 32 },
 ];
 
+const FOOD_CATEGORY_OPTIONS = [
+  { value: "generic", label: "Generic Produce (Default Baseline)" },
+  { value: "strawberry", label: "Strawberry / Berries" },
+  { value: "leafy_greens", label: "Leafy Greens" },
+  { value: "banana", label: "Banana (Chilling-Sensitive)" },
+  { value: "tomato", label: "Tomato" },
+  { value: "cucumber", label: "Cucumber" },
+  { value: "bell_pepper", label: "Bell Pepper" },
+  { value: "apple", label: "Apple" },
+  { value: "citrus", label: "Citrus (Orange / Lemon)" },
+  { value: "potato", label: "Potato / Tuber" },
+];
+
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 export function AnalyzerPage({
@@ -46,8 +60,10 @@ export function AnalyzerPage({
   const [clientQualityWarnings, setClientQualityWarnings] = useState<ClientImageQualityWarning[]>([]);
   const [enableRsl, setEnableRsl] = useState<boolean>(false);
   const [tAmb, setTAmb] = useState<number>(20.0);
+  const [foodCategory, setFoodCategory] = useState<string>("generic");
   const [explain, setExplain] = useState<boolean>(true);
   const [computeFaithfulness, setComputeFaithfulness] = useState<boolean>(false);
+  const [useMcDropout, setUseMcDropout] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -203,6 +219,8 @@ export function AnalyzerPage({
         enableRsl ? tAmb : null,
         explain,
         explain && computeFaithfulness,
+        useMcDropout ? 10 : 0,
+        foodCategory,
       );
       setResult(pred);
       appendHistoryEntry(pred);
@@ -214,12 +232,12 @@ export function AnalyzerPage({
     }
   };
 
-  const handleTemperatureChange = async (nextTemp: number) => {
+  const handleTemperatureChange = async (nextTemp: number, nextCategory = foodCategory) => {
     setTAmb(nextTemp);
     if (!result || !enableRsl) return;
     try {
       const probs = Object.values(result.fused_probabilities);
-      const sim = await simulateRsl(probs, nextTemp);
+      const sim = await simulateRsl(probs, nextTemp, nextCategory);
       setResult((prev) =>
         prev
           ? {
@@ -227,6 +245,7 @@ export function AnalyzerPage({
               t_amb_celsius: sim.t_amb_celsius,
               rsl_hours: sim.rsl_hours,
               rsl_days: sim.rsl_days,
+              rsl_validation_status: sim.validation_status,
               rsl_assumptions: sim.assumptions,
               rsl_warnings: sim.warnings,
               rsl_curve: sim.rsl_curve,
@@ -236,6 +255,12 @@ export function AnalyzerPage({
     } catch {
       // Non-blocking
     }
+  };
+
+  const handleCategoryChange = async (nextCat: string) => {
+    setFoodCategory(nextCat);
+    if (!result || !enableRsl) return;
+    await handleTemperatureChange(tAmb, nextCat);
   };
 
   const handleToggleRsl = async (checked: boolean) => {
@@ -259,7 +284,7 @@ export function AnalyzerPage({
     }
     try {
       const probs = Object.values(result.fused_probabilities);
-      const sim = await simulateRsl(probs, tAmb);
+      const sim = await simulateRsl(probs, tAmb, foodCategory);
       setResult((prev) =>
         prev
           ? {
@@ -267,6 +292,7 @@ export function AnalyzerPage({
               t_amb_celsius: sim.t_amb_celsius,
               rsl_hours: sim.rsl_hours,
               rsl_days: sim.rsl_days,
+              rsl_validation_status: sim.validation_status,
               rsl_assumptions: sim.assumptions,
               rsl_warnings: sim.warnings,
               rsl_curve: sim.rsl_curve,
@@ -531,6 +557,22 @@ export function AnalyzerPage({
 
             {enableRsl && (
               <div style={{ marginTop: "0.8rem", paddingLeft: "0.25rem" }}>
+                <label className="control-label" htmlFor="food-category-select">
+                  <span>Food-Specific Baseline Profile (Heuristic Prior)</span>
+                </label>
+                <select
+                  id="food-category-select"
+                  className="field-select"
+                  style={{ width: "100%", marginBottom: "0.75rem" }}
+                  value={foodCategory}
+                  onChange={(e) => void handleCategoryChange(e.target.value)}
+                >
+                  {FOOD_CATEGORY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
                 <label className="control-label" htmlFor="temp-slider">
                   <span>
                     <Thermometer size={14} style={{ verticalAlign: "text-bottom" }} /> Manual T<sub>amb</sub> (°C)
@@ -589,6 +631,18 @@ export function AnalyzerPage({
             </div>
           )}
 
+          <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", marginTop: "0.65rem" }}>
+            <input
+              id="mc-dropout-toggle"
+              type="checkbox"
+              checked={useMcDropout}
+              onChange={(e) => setUseMcDropout(e.target.checked)}
+            />
+            <label htmlFor="mc-dropout-toggle" style={{ fontSize: "0.83rem", fontWeight: 600 }}>
+              Monte Carlo Dropout epistemic uncertainty (T=10 passes)
+            </label>
+          </div>
+
           <button
             type="button"
             className="primary-btn"
@@ -624,8 +678,11 @@ export function AnalyzerPage({
               </p>
             </div>
           ) : (
-            <PredictionDetailsView result={result} />
+            <PredictionDetailsView result={result} sourceFile={selectedFile} foodCategory={foodCategory} />
           )}
+          <div style={{ marginTop: "1rem" }}>
+            <AssistantPanel prediction={result} />
+          </div>
         </section>
       </div>
     </div>

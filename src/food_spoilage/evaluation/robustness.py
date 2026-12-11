@@ -27,6 +27,10 @@ from food_spoilage.ensemble.calibration import (
     apply_temperature_scaling,
     classify_review_decision,
 )
+from food_spoilage.ensemble.mc_dropout import (
+    compute_ood_separation_metrics,
+    mc_dropout_predict_ensemble,
+)
 from food_spoilage.math_utils.information_theory import (
     compute_inverse_entropy_weights,
     compute_shannon_entropy,
@@ -173,13 +177,22 @@ def evaluate_perturbation_robustness(
     return report
 
 
+def _compute_energy_scores(logits_by_model: Mapping[str, torch.Tensor]) -> np.ndarray:
+    """Mean Helmholtz free-energy OOD score (-logsumexp(logits)) across backbones; higher -> more OOD."""
+    energies = [-torch.logsumexp(v.float(), dim=-1) for v in logits_by_model.values()]
+    return torch.stack(energies, dim=0).mean(dim=0).cpu().numpy()
+
+
 def evaluate_ood_uncertainty(
     models: Mapping[str, nn.Module],
     cfg: AppConfig,
     temperatures: Mapping[str, float] | None = None,
     num_samples: int = 32,
+    id_logits_dict: Mapping[str, torch.Tensor] | None = None,
+    id_mc_mi: np.ndarray | None = None,
+    mc_samples: int = 10,
 ) -> dict[str, Any]:
-    """Probe whether non-food OOD textures trigger higher predictive entropy and manual review."""
+    """Probe whether non-food OOD textures trigger higher predictive entropy and OOD separation."""
     device = resolve_device(cfg.project.device)
     ordered = {name: models[name].to(device).eval() for name in cfg.models.backbones}
     eval_tf = build_eval_transform(cfg.data)
@@ -187,7 +200,7 @@ def evaluate_ood_uncertainty(
 
     ood_tensors: list[torch.Tensor] = []
     for idx in range(num_samples):
-        mode = idx % 3
+        mode = idx % 4
         if mode == 0:
             arr = rng.integers(0, 255, size=(224, 224, 3), dtype=np.uint8)
         elif mode == 1:
@@ -195,9 +208,13 @@ def evaluate_ood_uncertainty(
             grid = ((np.sin(xs)[None, :] + 1.0) * 127.5).astype(np.uint8)
             arr = np.repeat(grid[..., None], 3, axis=2)
             arr = np.broadcast_to(arr, (224, 224, 3)).copy()
-        else:
+        elif mode == 2:
             checker = np.indices((224, 224)).sum(axis=0) // 16 % 2
             arr = np.stack([checker * 240, (1 - checker) * 240, checker * 120], axis=-1).astype(np.uint8)
+        else:
+            # Uniform saturated or extreme low-contrast artificial texture
+            val = 20 if (idx % 2 == 0) else 235
+            arr = np.full((224, 224, 3), val, dtype=np.uint8)
         ood_tensors.append(eval_tf(Image.fromarray(arr, mode="RGB")))
 
     batch = torch.stack(ood_tensors, dim=0).to(device)
@@ -218,14 +235,65 @@ def evaluate_ood_uncertainty(
         min_confidence=cfg.ensemble.abstention_min_confidence,
     )
     top_conf = fused.max(dim=-1).values
+    ood_energy = _compute_energy_scores(eval_logits)
 
-    return {
+    ood_mc_stats: dict[str, Any] | None = None
+    ood_mc_mi_arr: np.ndarray | None = None
+    if mc_samples >= 2:
+        mc_res = mc_dropout_predict_ensemble(
+            ordered,
+            batch,
+            mc_samples=mc_samples,
+            eps=cfg.ensemble.eps,
+            temperatures=temperatures,
+        )
+        ood_mc_mi_arr = mc_res.fused_mutual_information.cpu().numpy()
+        ood_mc_stats = {
+            "mc_samples": int(mc_samples),
+            "mean_predictive_entropy_bits": float(mc_res.fused_predictive_entropy.mean().item()),
+            "mean_expected_entropy_bits": float(mc_res.fused_expected_entropy.mean().item()),
+            "mean_mutual_information_bits": float(mc_res.fused_mutual_information.mean().item()),
+        }
+
+    separation: dict[str, Any] | None = None
+    if id_logits_dict is not None:
+        id_eval_logits = (
+            apply_temperature_scaling(id_logits_dict, temperatures)
+            if temperatures is not None
+            else {n: id_logits_dict[n].float().cpu() for n in model_names}
+        )
+        id_probs = {n: compute_softmax_probabilities(id_eval_logits[n]) for n in model_names}
+        id_stack = torch.stack([id_probs[n] for n in model_names], dim=1)
+        id_ent = torch.stack([compute_shannon_entropy(id_probs[n]) for n in model_names], dim=1)
+        id_w = compute_inverse_entropy_weights(id_ent, eps=cfg.ensemble.eps)
+        id_fused = fuse_probabilities(id_stack, id_w)
+        id_fused_ent = compute_shannon_entropy(id_fused).numpy()
+        id_neg_msp = (1.0 - id_fused.max(dim=-1).values).numpy()
+        id_energy = _compute_energy_scores(id_eval_logits)
+        separation = compute_ood_separation_metrics(
+            id_entropy=id_fused_ent,
+            ood_entropy=fused_ent.numpy(),
+            id_neg_msp=id_neg_msp,
+            ood_neg_msp=(1.0 - top_conf).numpy(),
+            id_energy=id_energy,
+            ood_energy=ood_energy,
+            id_mc_mi=id_mc_mi,
+            ood_mc_mi=ood_mc_mi_arr,
+        )
+
+    out: dict[str, Any] = {
         "num_ood_probes": int(num_samples),
-        "probe_note": "Synthetic non-food textures (noise, stripes, checkerboards) to test OOD confidence.",
+        "probe_note": "Synthetic non-food textures (noise, stripes, checkerboards, uniform fields) to test OOD confidence.",
         "mean_fused_entropy_bits": float(fused_ent.mean().item()),
         "mean_top_confidence": float(top_conf.mean().item()),
+        "mean_free_energy": float(np.mean(ood_energy)),
         "manual_review_rejection_rate": float(np.mean(review_flags)),
     }
+    if ood_mc_stats is not None:
+        out["ood_mc_dropout"] = ood_mc_stats
+    if separation is not None:
+        out["ood_separation"] = separation
+    return out
 
 
 def evaluate_per_category_metrics(

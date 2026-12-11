@@ -35,6 +35,119 @@ RSL_HEURISTIC_DISCLOSURE = (
     "cannot establish microbiological food safety, and are not guaranteed expiration dates."
 )
 
+# Configurable food-specific heuristic baseline priors (remain heuristic until validated with lab endpoint logs)
+FOOD_CATEGORY_RSL_PROFILES: dict[str, dict[str, Any]] = {
+    "generic": {
+        "display_name": "Generic Produce (Default Baseline)",
+        "rsl_base_hours": (168.0, 72.0, 24.0, 0.0),
+        "q10": 2.1,
+        "t_ref_celsius": 4.0,
+        "source_status": "heuristic_unvalidated",
+        "reference_note": "Project baseline heuristic parameters (168/72/24/0h at 4°C, Q10=2.1).",
+    },
+    "strawberry": {
+        "display_name": "Strawberry / Berries",
+        "rsl_base_hours": (72.0, 36.0, 12.0, 0.0),
+        "q10": 2.4,
+        "t_ref_celsius": 4.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Fast-respiring berry heuristic prior; requires observed endpoint calibration.",
+    },
+    "leafy_greens": {
+        "display_name": "Leafy Greens",
+        "rsl_base_hours": (96.0, 48.0, 16.0, 0.0),
+        "q10": 2.3,
+        "t_ref_celsius": 4.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Moisture-sensitive leafy produce heuristic prior; not lab-validated here.",
+    },
+    "banana": {
+        "display_name": "Banana (Chilling-Sensitive)",
+        "rsl_base_hours": (120.0, 60.0, 18.0, 0.0),
+        "q10": 2.1,
+        "t_ref_celsius": 13.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Uses 13°C reference baseline to reflect tropical chilling sensitivity; heuristic prior.",
+    },
+    "tomato": {
+        "display_name": "Tomato",
+        "rsl_base_hours": (168.0, 84.0, 24.0, 0.0),
+        "q10": 2.1,
+        "t_ref_celsius": 10.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Uses 10°C reference baseline for ripe-red storage kinetics; heuristic prior.",
+    },
+    "cucumber": {
+        "display_name": "Cucumber",
+        "rsl_base_hours": (168.0, 72.0, 24.0, 0.0),
+        "q10": 2.1,
+        "t_ref_celsius": 10.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Chilling-sensitive cucurbit heuristic prior; not empirically validated on FruQ-DB.",
+    },
+    "bell_pepper": {
+        "display_name": "Bell Pepper",
+        "rsl_base_hours": (192.0, 96.0, 24.0, 0.0),
+        "q10": 2.1,
+        "t_ref_celsius": 7.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Medium-respiration solanaceous heuristic prior; requires endpoint validation.",
+    },
+    "apple": {
+        "display_name": "Apple",
+        "rsl_base_hours": (336.0, 144.0, 48.0, 0.0),
+        "q10": 2.0,
+        "t_ref_celsius": 4.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Slower-respiring pome fruit heuristic prior; unvalidated experimentally.",
+    },
+    "citrus": {
+        "display_name": "Citrus (Orange / Lemon)",
+        "rsl_base_hours": (336.0, 168.0, 48.0, 0.0),
+        "q10": 1.9,
+        "t_ref_celsius": 4.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Thick-rind citrus heuristic prior; not empirically validated here.",
+    },
+    "potato": {
+        "display_name": "Potato / Tuber",
+        "rsl_base_hours": (504.0, 240.0, 72.0, 0.0),
+        "q10": 1.8,
+        "t_ref_celsius": 8.0,
+        "source_status": "heuristic_category_prior",
+        "reference_note": "Low-respiration tuber heuristic prior; requires storage endpoint records.",
+    },
+}
+
+
+def list_food_rsl_profiles() -> dict[str, dict[str, Any]]:
+    """Return all supported food-category RSL prior configurations."""
+    return {
+        k: {
+            "category": k,
+            "display_name": v["display_name"],
+            "rsl_base_hours": list(v["rsl_base_hours"]),
+            "q10": float(v["q10"]),
+            "t_ref_celsius": float(v["t_ref_celsius"]),
+            "source_status": v["source_status"],
+            "reference_note": v["reference_note"],
+        }
+        for k, v in FOOD_CATEGORY_RSL_PROFILES.items()
+    }
+
+
+def resolve_food_rsl_profile(food_category: str | None = None) -> dict[str, Any]:
+    """Resolve normalized food category to its RSL prior profile (defaults to `generic`)."""
+    slug = (food_category or "generic").strip().lower().replace("-", "_").replace(" ", "_")
+    if slug in ("", "multi_fruit_11_varieties", "other", "default"):
+        slug = "generic"
+    if slug not in FOOD_CATEGORY_RSL_PROFILES:
+        raise InvalidInputError(
+            f"Unsupported food_category '{food_category}'. Supported: {sorted(FOOD_CATEGORY_RSL_PROFILES.keys())}."
+        )
+    prof = FOOD_CATEGORY_RSL_PROFILES[slug]
+    return {"category": slug, **prof}
+
 
 def build_rsl_assumptions(
     predicted_stage: int,
@@ -47,10 +160,14 @@ def build_rsl_assumptions(
     q10: float = DEFAULT_Q10,
     t_ref_celsius: float = DEFAULT_T_REF_C,
     validation_status: str = "heuristic_unvalidated",
+    food_category: str = "generic",
+    profile_note: str | None = None,
 ) -> dict[str, Any]:
     """Build complete transparent assumptions & disclosure dictionary for API/UI/PDF reports."""
     return {
         "formula": RSL_FORMULA_STR,
+        "food_category": str(food_category),
+        "profile_note": profile_note or FOOD_CATEGORY_RSL_PROFILES.get(food_category, FOOD_CATEGORY_RSL_PROFILES["generic"])["reference_note"],
         "heuristic_banner": (
             "Empirically Validated"
             if validation_status == "empirically_validated"
@@ -70,8 +187,8 @@ def build_rsl_assumptions(
         "validation_status": validation_status,
         "disclosure": RSL_HEURISTIC_DISCLOSURE,
         "limitations": [
-            "Stage baselines (168h, 72h, 24h, 0h at 4°C) are modeling assumptions, not commodity-specific lab measurements.",
-            "Q10 = 2.1 is a configurable kinetic parameter and varies across produce species and storage atmospheres.",
+            f"Baselines {[int(v) for v in rsl_base_hours]}h at {float(t_ref_celsius):.1f}°C and Q10={float(q10):.2f} are modeling priors for '{food_category}', not verified lab measurements.",
+            "Category priors require real longitudinal storage observations before claiming empirical validation.",
             "Actual shelf life depends on humidity, packaging, cultivar, chilling injury, and microbial load.",
             "RGB images cannot detect invisible pathogens or guarantee food safety or expiration dates.",
         ],
@@ -228,12 +345,23 @@ def estimate_rsl_single(
     fused_probs: torch.Tensor,
     t_amb_celsius: float = DEFAULT_T_REF_C,
     predicted_stage: int | None = None,
-    rsl_base_hours: Sequence[float] = DEFAULT_RSL_BASE_HOURS,
-    q10: float = DEFAULT_Q10,
-    t_ref_celsius: float = DEFAULT_T_REF_C,
+    rsl_base_hours: Sequence[float] | None = None,
+    q10: float | None = None,
+    t_ref_celsius: float | None = None,
     validation_status: str = "heuristic_unvalidated",
+    food_category: str | None = None,
 ) -> RSLResult:
     """Estimate RSL for a single `(4,)` or `(1, 4)` fused probability distribution."""
+    prof = resolve_food_rsl_profile(food_category)
+    eff_base = rsl_base_hours if rsl_base_hours is not None else prof["rsl_base_hours"]
+    eff_q10 = float(q10) if q10 is not None else float(prof["q10"])
+    eff_tref = float(t_ref_celsius) if t_ref_celsius is not None else float(prof["t_ref_celsius"])
+    eff_status = (
+        validation_status
+        if (food_category is None or prof["category"] == "generic" or validation_status != "heuristic_unvalidated")
+        else str(prof["source_status"])
+    )
+
     p = _validate_probabilities(fused_probs)
     if p.ndim == 2:
         if p.shape[0] != 1:
@@ -249,15 +377,15 @@ def estimate_rsl_single(
         fused_probs=p.unsqueeze(0),
         predicted_stages=stage_tensor,
         t_amb_celsius=t_amb_celsius,
-        rsl_base_hours=rsl_base_hours,
-        q10=q10,
-        t_ref_celsius=t_ref_celsius,
+        rsl_base_hours=eff_base,
+        q10=eff_q10,
+        t_ref_celsius=eff_tref,
     )
     stage_idx = int(torch.argmax(p).item()) if predicted_stage is None else int(predicted_stage)
     rsl_h_val = float(rsl_h[0].item())
     p_spoil_val = float(p_spoil[0].item())
     temp_f_val = float(temp_factor[0].item())
-    base_stage_val = float(rsl_base_hours[stage_idx])
+    base_stage_val = float(eff_base[stage_idx])
     return RSLResult(
         predicted_stage=stage_idx,
         rsl_base_hours=base_stage_val,
@@ -267,7 +395,7 @@ def estimate_rsl_single(
         rsl_hours=rsl_h_val,
         rsl_days=float(rsl_h_val / 24.0),
         warnings=warns[0],
-        validation_status=validation_status,
+        validation_status=eff_status,
         assumptions=build_rsl_assumptions(
             predicted_stage=stage_idx,
             rsl_base_stage_hours=base_stage_val,
@@ -275,10 +403,12 @@ def estimate_rsl_single(
             t_amb_celsius=float(t_amb_celsius),
             temperature_factor=temp_f_val,
             rsl_hours=rsl_h_val,
-            rsl_base_hours=rsl_base_hours,
-            q10=q10,
-            t_ref_celsius=t_ref_celsius,
-            validation_status=validation_status,
+            rsl_base_hours=eff_base,
+            q10=eff_q10,
+            t_ref_celsius=eff_tref,
+            validation_status=eff_status,
+            food_category=str(prof["category"]),
+            profile_note=str(prof["reference_note"]),
         ),
     )
 

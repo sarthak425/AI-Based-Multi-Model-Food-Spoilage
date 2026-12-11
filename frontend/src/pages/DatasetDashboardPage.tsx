@@ -1,7 +1,15 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, ClipboardCheck, Database, Download, RefreshCw, ShieldCheck } from "lucide-react";
-import { API_BASE, fetchDatasetStats, fetchReviewQueue, submitManualReview } from "../services/api";
-import type { DatasetStatsResponse, ReviewQueueItem } from "../types/api";
+import { AlertTriangle, CheckCircle2, ClipboardCheck, Database, Download, RefreshCw, ShieldCheck, Thermometer } from "lucide-react";
+import {
+  API_BASE,
+  fetchDatasetStats,
+  fetchReviewQueue,
+  fetchRslObservations,
+  submitManualReview,
+  submitRslObservation,
+  trainRslRegressor,
+} from "../services/api";
+import type { DatasetStatsResponse, ReviewQueueItem, StorageObservationsResponse } from "../types/api";
 
 export function DatasetDashboardPage() {
   const [stats, setStats] = useState<DatasetStatsResponse | null>(null);
@@ -20,6 +28,17 @@ export function DatasetDashboardPage() {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
 
+  const [rslObs, setRslObs] = useState<StorageObservationsResponse | null>(null);
+  const [obsSpecimen, setObsSpecimen] = useState<string>("");
+  const [obsCategory, setObsCategory] = useState<string>("tomato");
+  const [obsStage, setObsStage] = useState<number>(0);
+  const [obsPSpoil, setObsPSpoil] = useState<number>(0.02);
+  const [obsTemp, setObsTemp] = useState<number>(10.0);
+  const [obsHours, setObsHours] = useState<number>(120.0);
+  const [obsEndpoint, setObsEndpoint] = useState<string>("50% surface spoilage onset");
+  const [obsFeedback, setObsFeedback] = useState<string | null>(null);
+  const [regressorMsg, setRegressorMsg] = useState<string | null>(null);
+
   const loadAll = async (sFilter = statusFilter, rFilter = reasonFilter) => {
     try {
       const ds = await fetchDatasetStats();
@@ -37,6 +56,58 @@ export function DatasetDashboardPage() {
       setQueueError(null);
     } catch (err) {
       setQueueError(err instanceof Error ? err.message : "Failed to load review queue.");
+    }
+
+    try {
+      const obs = await fetchRslObservations();
+      setRslObs(obs);
+    } catch {
+      // Optional endpoint fallback
+    }
+  };
+
+  const handleLogObservation = async () => {
+    if (!obsSpecimen.trim()) {
+      setObsFeedback("Enter a genuine specimen identifier before logging an endpoint record.");
+      return;
+    }
+    setObsFeedback(null);
+    try {
+      await submitRslObservation({
+        specimen_id: obsSpecimen.trim(),
+        food_category: obsCategory,
+        predicted_stage: obsStage,
+        p_spoil: obsPSpoil,
+        storage_temp_celsius: obsTemp,
+        observed_remaining_hours: obsHours,
+        endpoint_definition: obsEndpoint.trim() || "observed endpoint",
+        observer_id: reviewerId.trim() || "research_observer",
+        notes: "",
+      });
+      setObsSpecimen("");
+      setObsFeedback("Storage observation recorded cleanly in data/manifests/storage_observations.{json,csv}.");
+      const obs = await fetchRslObservations();
+      setRslObs(obs);
+    } catch (err) {
+      setObsFeedback(err instanceof Error ? err.message : "Failed saving storage observation.");
+    }
+  };
+
+  const handleTrainRegressor = async () => {
+    setRegressorMsg(null);
+    try {
+      const res = await trainRslRegressor();
+      if (res.trained) {
+        setRegressorMsg(
+          `Empirical Ridge regressor cross-validated: MAE=${Number(res.cv_mae_hours).toFixed(2)}h, RMSE=${Number(res.cv_rmse_hours).toFixed(2)}h (n=${res.n_samples}).`,
+        );
+      } else {
+        setRegressorMsg(String(res.message ?? "Insufficient real observations to train empirical regressor."));
+      }
+      const obs = await fetchRslObservations();
+      setRslObs(obs);
+    } catch (err) {
+      setRegressorMsg(err instanceof Error ? err.message : "Failed regressor training request.");
     }
   };
 
@@ -412,6 +483,108 @@ export function DatasetDashboardPage() {
                 </article>
               );
             })}
+          </div>
+        )}
+      </section>
+
+      {/* Storage Observations & Empirical RSL Calibration Gate */}
+      <section className="card">
+        <h2 className="card-title">
+          <Thermometer size={18} />
+          Longitudinal Storage Endpoint Records &amp; Empirical RSL Calibration
+        </h2>
+        <p style={{ marginTop: 0, fontSize: "0.86rem", color: "var(--text-muted)" }}>
+          Record real storage-time observations until quality endpoint to validate heuristic Q10 MAE/RMSE and unlock Ridge regression calibration (requires ≥15 genuine paired records; zero synthetic data is fabricated).
+        </p>
+
+        {rslObs && (
+          <div className="kpi-grid-4" style={{ marginBottom: "0.9rem" }}>
+            <div className="kpi-box">
+              <div className="kpi-label">Logged Observations</div>
+              <div className="kpi-value">{rslObs.summary.total_records}</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Validation Status</div>
+              <div className="kpi-value" style={{ fontSize: "0.95rem" }}>{rslObs.summary.validation_status}</div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Heuristic MAE (h)</div>
+              <div className="kpi-value">
+                {rslObs.summary.heuristic_validation ? rslObs.summary.heuristic_validation.mae_hours.toFixed(2) : "—"}
+              </div>
+            </div>
+            <div className="kpi-box">
+              <div className="kpi-label">Heuristic RMSE (h)</div>
+              <div className="kpi-value">
+                {rslObs.summary.heuristic_validation ? rslObs.summary.heuristic_validation.rmse_hours.toFixed(2) : "—"}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div style={{ display: "flex", gap: "0.55rem", flexWrap: "wrap", alignItems: "center", marginBottom: "0.75rem" }}>
+          <input
+            type="text"
+            className="field-input"
+            placeholder="Specimen ID (e.g., tomato_lotA_01)"
+            value={obsSpecimen}
+            onChange={(e) => setObsSpecimen(e.target.value)}
+            style={{ minWidth: 190 }}
+          />
+          <select className="field-select" aria-label="Observation food category" value={obsCategory} onChange={(e) => setObsCategory(e.target.value)}>
+            <option value="generic">generic</option>
+            <option value="strawberry">strawberry</option>
+            <option value="leafy_greens">leafy_greens</option>
+            <option value="banana">banana</option>
+            <option value="tomato">tomato</option>
+            <option value="cucumber">cucumber</option>
+            <option value="bell_pepper">bell_pepper</option>
+            <option value="apple">apple</option>
+            <option value="citrus">citrus</option>
+            <option value="potato">potato</option>
+          </select>
+          <select className="field-select" aria-label="Observed initial stage" value={obsStage} onChange={(e) => setObsStage(Number(e.target.value))}>
+            <option value={0}>Stage 0</option>
+            <option value={1}>Stage 1</option>
+            <option value={2}>Stage 2</option>
+            <option value={3}>Stage 3</option>
+          </select>
+          <label style={{ fontSize: "0.78rem" }}>
+            P_spoil{" "}
+            <input type="number" className="field-input" step={0.05} min={0} max={1} value={obsPSpoil} onChange={(e) => setObsPSpoil(Number(e.target.value))} style={{ width: 64 }} />
+          </label>
+          <label style={{ fontSize: "0.78rem" }}>
+            T(°C){" "}
+            <input type="number" className="field-input" step={1} value={obsTemp} onChange={(e) => setObsTemp(Number(e.target.value))} style={{ width: 64 }} />
+          </label>
+          <label style={{ fontSize: "0.78rem" }}>
+            Obs Hours{" "}
+            <input type="number" className="field-input" step={1} min={0} value={obsHours} onChange={(e) => setObsHours(Number(e.target.value))} style={{ width: 76 }} />
+          </label>
+          <input
+            type="text"
+            className="field-input"
+            placeholder="Endpoint criteria"
+            value={obsEndpoint}
+            onChange={(e) => setObsEndpoint(e.target.value)}
+            style={{ minWidth: 180 }}
+          />
+          <button type="button" className="secondary-btn" onClick={() => void handleLogObservation()}>
+            Log Endpoint Observation
+          </button>
+          <button type="button" className="chip-btn" onClick={() => void handleTrainRegressor()}>
+            Train Empirical Regressor (Gate ≥15)
+          </button>
+        </div>
+
+        {obsFeedback && (
+          <div className="banner info" style={{ marginBottom: "0.5rem" }}>
+            <span>{obsFeedback}</span>
+          </div>
+        )}
+        {regressorMsg && (
+          <div className="banner warn" style={{ marginBottom: "0.5rem" }}>
+            <span>{regressorMsg}</span>
           </div>
         )}
       </section>

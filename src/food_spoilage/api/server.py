@@ -26,6 +26,11 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
+from food_spoilage.assistant.contract import GroundedAssistantConfig
+from food_spoilage.assistant.service import (
+    answer_grounded_question,
+    check_ollama_health,
+)
 from food_spoilage.config import AppConfig, load_config
 from food_spoilage.datasets.labeling import get_class_metadata
 from food_spoilage.datasets.review_audit import (
@@ -37,11 +42,31 @@ from food_spoilage.datasets.review_audit import (
     record_manual_review,
 )
 from food_spoilage.exceptions import InvalidInputError
+from food_spoilage.explainability.localization import (
+    DEFAULT_DEFECT_ANNOTATIONS_JSON,
+    boxes_to_binary_mask,
+    evaluate_gradcam_localization_on_sample,
+    load_defect_annotations,
+    save_defect_annotation,
+)
 from food_spoilage.inference.predictor import FoodSpoilagePredictor
 from food_spoilage.models.backbones import BACKBONE_FEATURE_DIMS, count_parameters
 from food_spoilage.models.registry import build_backbone
 from food_spoilage.preprocessing.quality import inspect_image_quality
-from food_spoilage.shelf_life.rsl import estimate_rsl_single
+from food_spoilage.shelf_life.observations import (
+    DEFAULT_RSL_REGRESSOR_JSON,
+    DEFAULT_STORAGE_OBSERVATIONS_CSV,
+    DEFAULT_STORAGE_OBSERVATIONS_JSON,
+    load_storage_observations,
+    record_storage_observation,
+    summarize_storage_observations,
+    train_and_evaluate_rsl_regressor,
+)
+from food_spoilage.shelf_life.rsl import (
+    estimate_rsl_single,
+    list_food_rsl_profiles,
+    resolve_food_rsl_profile,
+)
 from food_spoilage.utils.device import resolve_device
 from food_spoilage.utils.logging import get_logger
 
@@ -59,6 +84,7 @@ class RSLSimulateRequest(BaseModel):
     fused_probs: list[float] = Field(..., min_length=4, max_length=4)
     t_amb_celsius: float = 4.0
     temperatures: list[float] = Field(default_factory=lambda: list(DEFAULT_CURVE_TEMPS))
+    food_category: str = "generic"
 
 
 class ManualReviewRequest(BaseModel):
@@ -68,6 +94,41 @@ class ManualReviewRequest(BaseModel):
     reviewed_stage_label: int = Field(..., ge=0, le=3)
     reviewer_id: str = Field(default="authorized_reviewer", min_length=1)
     review_notes: str = Field(default="")
+
+
+class DefectAnnotationRequest(BaseModel):
+    """Manual bounding-box defect annotation record (never treated as auto segmentation)."""
+
+    sample_id: str = Field(..., min_length=1)
+    boxes: list[list[float]] = Field(..., min_length=1)
+    normalized: bool = True
+    food_category: str = "generic"
+    annotator_id: str = "authorized_annotator"
+    notes: str = ""
+
+
+class StorageObservationRequest(BaseModel):
+    """Observed real longitudinal storage endpoint record for honest RSL validation."""
+
+    specimen_id: str = Field(..., min_length=1)
+    food_category: str = "generic"
+    predicted_stage: int = Field(..., ge=0, le=3)
+    p_spoil: float = Field(..., ge=0.0, le=1.0)
+    storage_temp_celsius: float = Field(..., ge=-273.15)
+    observed_remaining_hours: float = Field(..., ge=0.0)
+    endpoint_definition: str = Field(..., min_length=1)
+    observer_id: str = "research_observer"
+    notes: str = ""
+
+
+class ChatAssistantRequest(BaseModel):
+    """Request payload for the grounded Ollama / offline explanation chatbot."""
+
+    question: str = Field(..., min_length=1, max_length=2000)
+    prediction_payload: dict[str, Any] | None = None
+    history: list[dict[str, str]] = Field(default_factory=list)
+    model_name: str | None = None
+    use_ollama: bool = True
 
 
 def _decode_and_validate_upload(file: UploadFile) -> tuple[Image.Image, dict[str, Any], str]:
@@ -168,10 +229,15 @@ def create_app(
         evaluation_report_path
         or Path(app_cfg.project.output_dir) / "evaluation" / "evaluation_report.json"
     )
+    external_eval_path = Path(app_cfg.project.output_dir) / "evaluation" / "external" / "external_evaluation_report.json"
     manifests_dir = Path(app_cfg.data.splits_path).parent
     review_queue_csv = manifests_dir / DEFAULT_REVIEW_QUEUE_CSV.name
     manual_reviews_json = manifests_dir / DEFAULT_MANUAL_REVIEWS_JSON.name
     manual_reviews_csv = manifests_dir / DEFAULT_MANUAL_REVIEWS_CSV.name
+    defect_annotations_json = manifests_dir / DEFAULT_DEFECT_ANNOTATIONS_JSON.name
+    storage_observations_json = manifests_dir / DEFAULT_STORAGE_OBSERVATIONS_JSON.name
+    storage_observations_csv = manifests_dir / DEFAULT_STORAGE_OBSERVATIONS_CSV.name
+    rsl_regressor_json = Path(app_cfg.project.output_dir) / "shelf_life" / DEFAULT_RSL_REGRESSOR_JSON.name
     resolved_temps = temperatures or _load_calibration_temperatures(app_cfg)
 
     all_ckpts_exist = all(
@@ -280,6 +346,8 @@ def create_app(
         t_amb: float | None,
         explain: bool,
         compute_faith: bool,
+        mc_samples: int = 0,
+        food_category: str = "generic",
     ) -> dict[str, Any]:
         assert predictor is not None
         preds, aligned_rgbs = predictor.predict_batch(
@@ -287,22 +355,27 @@ def create_app(
             t_amb_celsius=t_amb,
             explain=explain,
             compute_faithfulness=compute_faith,
+            mc_samples=mc_samples,
+            food_category=food_category,
         )
         pred = preds[0]
         aligned_rgb = aligned_rgbs[0]
 
         rsl_curve: list[dict[str, float]] = []
         if t_amb is not None:
+            prof = resolve_food_rsl_profile(food_category)
+            use_custom_cat = prof["category"] != "generic"
             fused_vec = torch.tensor(list(pred.fused_probabilities.values()), dtype=torch.float32)
             for temp_c in DEFAULT_CURVE_TEMPS:
                 pt = estimate_rsl_single(
                     fused_probs=fused_vec,
                     t_amb_celsius=temp_c,
                     predicted_stage=pred.predicted_stage,
-                    rsl_base_hours=app_cfg.shelf_life.rsl_base_hours,
-                    q10=app_cfg.shelf_life.q10,
-                    t_ref_celsius=app_cfg.shelf_life.t_ref_celsius,
-                    validation_status=app_cfg.shelf_life.validation_status,
+                    rsl_base_hours=None if use_custom_cat else app_cfg.shelf_life.rsl_base_hours,
+                    q10=None if use_custom_cat else app_cfg.shelf_life.q10,
+                    t_ref_celsius=None if use_custom_cat else app_cfg.shelf_life.t_ref_celsius,
+                    validation_status=pred.rsl_validation_status,
+                    food_category=food_category,
                 )
                 rsl_curve.append({"t_amb_celsius": temp_c, "rsl_hours": pt.rsl_hours})
 
@@ -357,6 +430,8 @@ def create_app(
         t_amb: float | None = Form(None),
         explain: bool = Form(True),
         faithfulness: bool = Form(False),
+        mc_samples: int = Form(0),
+        food_category: str = Form("generic"),
     ) -> dict[str, Any]:
         if predictor is None:
             raise HTTPException(
@@ -371,6 +446,13 @@ def create_app(
         resolved_t = None if isinstance(t_amb, type(Form(None))) else t_amb
         resolved_explain = explain if isinstance(explain, bool) else True
         compute_faith = faithfulness if isinstance(faithfulness, bool) else False
+        resolved_mc = mc_samples if isinstance(mc_samples, int) else 0
+        resolved_cat = food_category if isinstance(food_category, str) else "generic"
+        if resolved_mc not in (0,) and not (2 <= resolved_mc <= 50):
+            raise HTTPException(
+                status_code=422,
+                detail="mc_samples must be 0 (deterministic) or an integer between 2 and 50.",
+            )
         try:
             return _format_prediction_payload(
                 rgb_pil=rgb_pil,
@@ -379,6 +461,8 @@ def create_app(
                 t_amb=resolved_t,
                 explain=resolved_explain,
                 compute_faith=compute_faith,
+                mc_samples=resolved_mc,
+                food_category=resolved_cat,
             )
         except InvalidInputError as exc:
             logger.warning("Rejected inference input: %s", exc)
@@ -395,6 +479,7 @@ def create_app(
         files: list[UploadFile] = File(...),
         t_amb: float | None = Form(None),
         explain: bool = Form(False),
+        food_category: str = Form("generic"),
     ) -> dict[str, Any]:
         if predictor is None:
             raise HTTPException(
@@ -414,6 +499,7 @@ def create_app(
 
         resolved_t = None if isinstance(t_amb, type(Form(None))) else t_amb
         resolved_explain = explain if isinstance(explain, bool) else False
+        resolved_cat = food_category if isinstance(food_category, str) else "generic"
 
         results: list[dict[str, Any]] = []
         stage_counts: dict[str, int] = {meta["name"]: 0 for meta in get_class_metadata()}
@@ -432,6 +518,7 @@ def create_app(
                     t_amb=resolved_t,
                     explain=resolved_explain,
                     compute_faith=False,
+                    food_category=resolved_cat,
                 )
                 stage_lbl = str(pred_payload["predicted_label"])
                 stage_counts[stage_lbl] = stage_counts.get(stage_lbl, 0) + 1
@@ -497,13 +584,16 @@ def create_app(
     def simulate_rsl(payload: RSLSimulateRequest) -> dict[str, Any]:
         try:
             probs_t = torch.tensor(payload.fused_probs, dtype=torch.float32)
+            prof = resolve_food_rsl_profile(payload.food_category)
+            use_custom_cat = prof["category"] != "generic"
             point = estimate_rsl_single(
                 fused_probs=probs_t,
                 t_amb_celsius=payload.t_amb_celsius,
-                rsl_base_hours=app_cfg.shelf_life.rsl_base_hours,
-                q10=app_cfg.shelf_life.q10,
-                t_ref_celsius=app_cfg.shelf_life.t_ref_celsius,
+                rsl_base_hours=None if use_custom_cat else app_cfg.shelf_life.rsl_base_hours,
+                q10=None if use_custom_cat else app_cfg.shelf_life.q10,
+                t_ref_celsius=None if use_custom_cat else app_cfg.shelf_life.t_ref_celsius,
                 validation_status=app_cfg.shelf_life.validation_status,
+                food_category=payload.food_category,
             )
             curve = []
             for t_val in payload.temperatures:
@@ -511,10 +601,11 @@ def create_app(
                     fused_probs=probs_t,
                     t_amb_celsius=t_val,
                     predicted_stage=point.predicted_stage,
-                    rsl_base_hours=app_cfg.shelf_life.rsl_base_hours,
-                    q10=app_cfg.shelf_life.q10,
-                    t_ref_celsius=app_cfg.shelf_life.t_ref_celsius,
+                    rsl_base_hours=None if use_custom_cat else app_cfg.shelf_life.rsl_base_hours,
+                    q10=None if use_custom_cat else app_cfg.shelf_life.q10,
+                    t_ref_celsius=None if use_custom_cat else app_cfg.shelf_life.t_ref_celsius,
                     validation_status=app_cfg.shelf_life.validation_status,
+                    food_category=payload.food_category,
                 )
                 curve.append({"t_amb_celsius": t_val, "rsl_hours": c_pt.rsl_hours})
         except InvalidInputError as exc:
@@ -533,6 +624,60 @@ def create_app(
             "warnings": point.warnings,
             "rsl_curve": curve,
         }
+
+    @app.get("/api/rsl/profiles")
+    def get_rsl_profiles() -> dict[str, Any]:
+        return {
+            "profiles": list_food_rsl_profiles(),
+            "validation_notice": (
+                "Category profiles provide literature/domain heuristic starting baselines and "
+                "require real longitudinal storage observations before calibration."
+            ),
+        }
+
+    @app.get("/api/rsl/observations")
+    def get_rsl_observations() -> dict[str, Any]:
+        records = load_storage_observations(storage_observations_json)
+        regressor = _safe_load_json(rsl_regressor_json)
+        return {
+            "records": records,
+            "summary": summarize_storage_observations(records),
+            "regressor": regressor,
+        }
+
+    @app.post("/api/rsl/observations")
+    def create_rsl_observation(payload: StorageObservationRequest) -> dict[str, Any]:
+        try:
+            rec = record_storage_observation(
+                specimen_id=payload.specimen_id,
+                food_category=payload.food_category,
+                predicted_stage=payload.predicted_stage,
+                p_spoil=payload.p_spoil,
+                storage_temp_celsius=payload.storage_temp_celsius,
+                observed_remaining_hours=payload.observed_remaining_hours,
+                endpoint_definition=payload.endpoint_definition,
+                observer_id=payload.observer_id,
+                notes=payload.notes,
+                json_path=storage_observations_json,
+                csv_path=storage_observations_csv,
+            )
+            records = load_storage_observations(storage_observations_json)
+            return {
+                "status": "ok",
+                "record": rec,
+                "summary": summarize_storage_observations(records),
+            }
+        except InvalidInputError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/rsl/train-regressor")
+    def train_rsl_regressor_endpoint() -> dict[str, Any]:
+        records = load_storage_observations(storage_observations_json)
+        return train_and_evaluate_rsl_regressor(
+            records=records,
+            random_seed=app_cfg.project.seed,
+            output_path=rsl_regressor_json,
+        )
 
     @app.get("/api/evaluation")
     def evaluation_report() -> dict[str, Any]:
@@ -557,6 +702,24 @@ def create_app(
         return {
             "available": True,
             "report": report,
+            "message": None,
+        }
+
+    @app.get("/api/evaluation/external")
+    def external_evaluation_report() -> dict[str, Any]:
+        ext_report = _safe_load_json(external_eval_path)
+        if ext_report is None:
+            return {
+                "available": False,
+                "report": None,
+                "message": (
+                    "No external evaluation report generated yet. Run scripts/evaluate_external.py "
+                    "on an independent folder dataset or manifest CSV."
+                ),
+            }
+        return {
+            "available": True,
+            "report": ext_report,
             "message": None,
         }
 
@@ -771,5 +934,131 @@ def create_app(
             media_type="application/json",
             headers={"Content-Disposition": "attachment; filename=manual_review_audit.json"},
         )
+
+    @app.get("/api/localization/annotations")
+    def get_localization_annotations() -> dict[str, Any]:
+        store = load_defect_annotations(defect_annotations_json)
+        sanitized = [
+            {k: v for k, v in rec.items() if k != "image_path"}
+            for rec in store.values()
+        ]
+        return {"count": len(sanitized), "annotations": sanitized}
+
+    @app.post("/api/localization/annotations")
+    def create_localization_annotation(payload: DefectAnnotationRequest) -> dict[str, Any]:
+        try:
+            saved = save_defect_annotation(
+                sample_id=payload.sample_id,
+                boxes=payload.boxes,
+                normalized=payload.normalized,
+                food_category=payload.food_category,
+                annotator_id=payload.annotator_id,
+                notes=payload.notes,
+                annotations_path=defect_annotations_json,
+            )
+            return {
+                "status": "ok",
+                "annotation": {k: v for k, v in saved.items() if k != "image_path"},
+            }
+        except InvalidInputError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/localization/evaluate")
+    def evaluate_localization_endpoint(
+        file: UploadFile = File(...),
+        boxes_json: str = Form(...),
+        normalized: bool = Form(True),
+        threshold: float = Form(0.5),
+        sample_id: str | None = Form(None),
+        food_category: str = Form("generic"),
+        save_annotation: bool = Form(False),
+    ) -> dict[str, Any]:
+        if predictor is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Trained model checkpoints or untrained demo mode required for Grad-CAM++ localization.",
+            )
+        rgb_pil, _, safe_name = _decode_and_validate_upload(file)
+        resolved_norm = normalized if isinstance(normalized, bool) else True
+        resolved_thresh = threshold if isinstance(threshold, (int, float)) and not isinstance(threshold, bool) else 0.5
+        resolved_sample_id = (
+            sample_id
+            if isinstance(sample_id, str) and sample_id.strip()
+            else Path(safe_name).stem
+        )
+        resolved_cat = food_category if isinstance(food_category, str) else "generic"
+        resolved_save = save_annotation if isinstance(save_annotation, bool) else False
+
+        try:
+            boxes = json.loads(boxes_json)
+            if not isinstance(boxes, list):
+                raise InvalidInputError("boxes_json must decode to a JSON array of [x1, y1, x2, y2] boxes.")
+            gt_mask = boxes_to_binary_mask(
+                boxes=boxes,
+                height=app_cfg.data.image_size,
+                width=app_cfg.data.image_size,
+                normalized=resolved_norm,
+            )
+            loc_res = evaluate_gradcam_localization_on_sample(
+                models=predictor.models,
+                ensemble=predictor.ensemble,
+                cfg=app_cfg,
+                rgb_image=rgb_pil,
+                gt_mask=gt_mask,
+                temperatures=predictor.temperatures if predictor.calibrated else None,
+                threshold=float(resolved_thresh),
+            )
+            if resolved_save:
+                save_defect_annotation(
+                    sample_id=resolved_sample_id,
+                    boxes=boxes,
+                    normalized=resolved_norm,
+                    food_category=resolved_cat,
+                    annotations_path=defect_annotations_json,
+                )
+            return {
+                "filename": safe_name,
+                "saved_annotation": resolved_save,
+                **loc_res,
+            }
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=422, detail="boxes_json is not valid JSON.") from None
+        except InvalidInputError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.get("/api/chat/status")
+    def chat_status() -> dict[str, Any]:
+        """Inspect local Ollama availability without altering core CNN predictions."""
+        cfg = GroundedAssistantConfig()
+        ollama = check_ollama_health(base_url=cfg.base_url, timeout=1.0)
+        pulled = ollama.get("models") or []
+        effective_model = (
+            cfg.model_name
+            if (not pulled or cfg.model_name in pulled)
+            else str(pulled[0])
+        )
+        return {
+            "ollama": ollama,
+            "default_model": effective_model,
+            "fallback_mode": "deterministic_grounded_fallback",
+        }
+
+    @app.post("/api/chat")
+    def chat_assistant(request: ChatAssistantRequest) -> dict[str, Any]:
+        """Answer user questions grounded strictly on backend CNN/RSL outputs."""
+        cfg = GroundedAssistantConfig(
+            enabled=bool(request.use_ollama),
+            model_name=request.model_name or GroundedAssistantConfig.model_name,
+        )
+        try:
+            return answer_grounded_question(
+                user_question=request.question,
+                prediction_payload=request.prediction_payload,
+                history=request.history,
+                cfg=cfg,
+                try_ollama=bool(request.use_ollama),
+            )
+        except InvalidInputError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
 
     return app

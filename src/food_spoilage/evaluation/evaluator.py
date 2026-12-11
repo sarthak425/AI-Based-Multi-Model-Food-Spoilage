@@ -21,6 +21,10 @@ from food_spoilage.ensemble.calibration import (
     compute_confidence_clipped_weights,
 )
 from food_spoilage.ensemble.fusion import UncertaintyAwareEnsemble
+from food_spoilage.ensemble.mc_dropout import (
+    evaluate_mc_dropout_on_loader,
+    mcnemar_exact_test,
+)
 from food_spoilage.evaluation.benchmark import benchmark_inference_suite
 from food_spoilage.evaluation.metrics import (
     compute_calibration_metrics,
@@ -187,6 +191,8 @@ def evaluate_ensemble_on_loader(
     test_df: pd.DataFrame | None = None,
     run_robustness: bool = False,
     run_gradcam_examples: bool = False,
+    run_mc_dropout: bool = True,
+    mc_samples: int = 10,
 ) -> dict[str, Any]:
     """Run complete Priority 1 & 2 evaluation on the held-out test DataLoader."""
     device = resolve_device(cfg.project.device)
@@ -331,6 +337,20 @@ def evaluate_ensemble_on_loader(
             "equal_accuracy": results_by_system["equal_weight_ensemble"]["accuracy"],
             "dynamic_macro_f1": results_by_system["dynamic_entropy_ensemble"]["macro_f1"],
             "equal_macro_f1": results_by_system["equal_weight_ensemble"]["macro_f1"],
+            "dynamic_weighted_f1": results_by_system["dynamic_entropy_ensemble"]["weighted_f1"],
+            "equal_weighted_f1": results_by_system["equal_weight_ensemble"]["weighted_f1"],
+            "mcnemar_equal_vs_dynamic": mcnemar_exact_test(y_true, y_pred_eq, y_pred_dyn),
+            **(
+                {
+                    "mcnemar_equal_vs_calibrated_dynamic": mcnemar_exact_test(
+                        y_true,
+                        y_pred_eq,
+                        np.argmax(cal_fused_np, axis=1),
+                    )
+                }
+                if cal_fused_np is not None
+                else {}
+            ),
         },
         "mean_entropy_per_model": {
             name: float(entropies_arr[:, idx].mean()) for idx, name in enumerate(model_names)
@@ -359,11 +379,31 @@ def evaluate_ensemble_on_loader(
     if calibration_analysis is not None:
         report["calibration_analysis"] = calibration_analysis
 
-    if test_df is not None and "food_category" in test_df.columns:
+    if test_df is not None:
         eval_probs = cal_fused_np if cal_fused_np is not None else candidates["dynamic_entropy_ensemble"]
-        report["per_category"] = evaluate_per_category_metrics(
-            test_df, y_true=y_true, y_pred=np.argmax(eval_probs, axis=1)
+        eval_preds = np.argmax(eval_probs, axis=1)
+        if "food_category" in test_df.columns:
+            report["per_category"] = evaluate_per_category_metrics(
+                test_df, y_true=y_true, y_pred=eval_preds, category_col="food_category"
+            )
+        if "phash_cluster_id" in test_df.columns:
+            report["per_visual_cluster"] = evaluate_per_category_metrics(
+                test_df, y_true=y_true, y_pred=eval_preds, category_col="phash_cluster_id"
+            )
+
+    id_mc_mi: np.ndarray | None = None
+    if run_mc_dropout and mc_samples >= 2:
+        mc_eval = evaluate_mc_dropout_on_loader(
+            models=ordered_models,
+            loader=loader,
+            device=device,
+            mc_samples=mc_samples,
+            eps=cfg.ensemble.eps,
+            temperatures=fitted_temperatures,
         )
+        raw_mc = mc_eval.pop("raw_arrays", {})
+        id_mc_mi = raw_mc.get("mutual_information")
+        report["mc_dropout_analysis"] = mc_eval
 
     if run_robustness and test_df is not None:
         report["robustness"] = evaluate_perturbation_robustness(
@@ -376,6 +416,9 @@ def evaluate_ensemble_on_loader(
             models=ordered_models,
             cfg=cfg,
             temperatures=fitted_temperatures,
+            id_logits_dict=test_logits,
+            id_mc_mi=id_mc_mi,
+            mc_samples=mc_samples if run_mc_dropout else 0,
         )
 
     if run_gradcam_examples:

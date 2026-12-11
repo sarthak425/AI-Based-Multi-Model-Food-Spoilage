@@ -93,6 +93,8 @@ export interface RSLAssumptions {
   rsl_base_stage_hours: number;
   rsl_base_hours_table: number[];
   p_spoil: number;
+  food_category?: string;
+  profile_note?: string;
   q10: number;
   t_ref_celsius: number;
   t_amb_celsius: number;
@@ -121,6 +123,96 @@ export interface ImageQualityReport {
     mean_brightness: number;
     saturated_fraction: number;
   };
+}
+
+export interface MCDropoutSummary {
+  mc_samples: number;
+  predictive_entropy_bits: number;
+  aleatoric_expected_entropy_bits: number;
+  epistemic_mutual_information_bits: number;
+  mean_prob_std: number;
+  per_model_mutual_information_bits: Record<string, number>;
+  mc_fused_probabilities: Record<string, number>;
+}
+
+export interface LocalizationMetricResult {
+  threshold: number;
+  iou: number;
+  dice: number;
+  pointing_game_hit: boolean;
+  peak_yx: [number, number];
+  energy_inside_mask_ratio: number;
+  gt_defect_area_ratio: number;
+  best_sweep_threshold: number;
+  best_iou: number;
+  best_dice: number;
+  threshold_sweep: Array<{ threshold: number; iou: number; dice: number }>;
+  disclaimer: string;
+}
+
+export interface LocalizationEvalResponse {
+  filename: string;
+  saved_annotation: boolean;
+  predicted_stage: number;
+  threshold: number;
+  ensemble_localization: LocalizationMetricResult;
+  per_model_localization: Record<string, LocalizationMetricResult>;
+  disclaimer: string;
+}
+
+export interface FoodRSLProfile {
+  category: string;
+  display_name: string;
+  rsl_base_hours: number[];
+  q10: number;
+  t_ref_celsius: number;
+  source_status: string;
+  reference_note: string;
+}
+
+export interface StorageObservationRecord {
+  observation_id: string;
+  specimen_id: string;
+  food_category: string;
+  predicted_stage: number;
+  p_spoil: number;
+  storage_temp_celsius: number;
+  predicted_heuristic_hours: number;
+  observed_remaining_hours: number;
+  endpoint_definition: string;
+  observer_id: string;
+  notes: string;
+  recorded_at_utc: string;
+}
+
+export interface StorageObservationsResponse {
+  records: StorageObservationRecord[];
+  summary: {
+    total_records: number;
+    categories: Record<string, number>;
+    mean_observed_hours?: number;
+    mean_heuristic_hours?: number;
+    heuristic_validation: {
+      n_samples: number;
+      mae_hours: number;
+      rmse_hours: number;
+      mean_bias_hours: number;
+      spearman_r: number | null;
+    } | null;
+    validation_status: string;
+    note?: string;
+  };
+  regressor: {
+    trained: boolean;
+    validation_status: string;
+    n_samples?: number;
+    cv_mae_hours?: number;
+    cv_rmse_hours?: number;
+    cv_r2?: number;
+    heuristic_mae_hours?: number;
+    heuristic_rmse_hours?: number;
+    message?: string;
+  } | null;
 }
 
 export interface PredictionResponse {
@@ -157,6 +249,7 @@ export interface PredictionResponse {
   gradcam_status: "ok" | "skipped" | "failed";
   heatmap_legend?: HeatmapLegend;
   faithfulness_metrics?: FaithfulnessCurveData | null;
+  mc_dropout?: MCDropoutSummary | null;
   image_quality?: ImageQualityReport;
   safety_disclaimer: string;
   rsl_curve: RSLCurvePoint[];
@@ -248,7 +341,31 @@ export interface EvaluationResponse {
         equal_accuracy: number;
         dynamic_macro_f1: number;
         equal_macro_f1: number;
+        dynamic_weighted_f1?: number;
+        equal_weighted_f1?: number;
+        mcnemar_equal_vs_dynamic?: {
+          n_samples: number;
+          both_correct: number;
+          only_a_correct: number;
+          only_b_correct: number;
+          both_wrong: number;
+          discordant_pairs: number;
+          chi2_continuity_corrected: number;
+          exact_p_value: number;
+          significant_at_0_05: boolean;
+        };
       };
+    };
+    mc_dropout_analysis?: {
+      mc_samples: number;
+      num_samples: number;
+      accuracy: number;
+      calibration: CalibrationMetrics;
+      mean_predictive_entropy_bits: number;
+      mean_expected_entropy_bits: number;
+      mean_mutual_information_bits: number;
+      mean_mi_correct: number | null;
+      mean_mi_incorrect: number | null;
     };
     calibration_analysis?: {
       temperatures: Record<string, number>;
@@ -289,7 +406,26 @@ export interface EvaluationResponse {
       probe_note: string;
       mean_fused_entropy_bits: number;
       mean_top_confidence: number;
+      mean_free_energy?: number;
       manual_review_rejection_rate: number;
+      ood_mc_dropout?: {
+        mc_samples: number;
+        mean_predictive_entropy_bits: number;
+        mean_expected_entropy_bits: number;
+        mean_mutual_information_bits: number;
+      };
+      ood_separation?: {
+        num_id_samples: number;
+        num_ood_samples: number;
+        auroc_fused_entropy: number;
+        fpr95_fused_entropy: number;
+        auroc_neg_max_softmax_prob: number;
+        fpr95_neg_max_softmax_prob: number;
+        auroc_free_energy: number;
+        fpr95_free_energy: number;
+        auroc_mc_mutual_information?: number;
+        fpr95_mc_mutual_information?: number;
+      };
     };
     gradcam_verification?: {
       note: string;
@@ -309,15 +445,40 @@ export interface EvaluationResponse {
       }>;
     };
     per_category?: Record<string, { count: number; accuracy: number; macro_f1: number }>;
+    per_visual_cluster?: Record<string, { count: number; accuracy: number; macro_f1: number }>;
+    external_provenance?: Record<string, unknown>;
+    cross_dataset_leakage_audit?: Record<string, unknown>;
     benchmarks_batch1_cpu?: {
       device: string;
+      process_rss_mb?: number | null;
       latency_ms: Record<string, { mean_ms: number; median_ms: number; p95_ms: number }>;
+      memory_mb?: Record<
+        string,
+        {
+          process_rss_mb: number | null;
+          cpu_tracemalloc_peak_mb: number;
+          cuda_baseline_allocated_mb: number | null;
+          cuda_peak_allocated_mb: number | null;
+          cuda_peak_reserved_mb: number | null;
+        }
+      >;
     };
     benchmarks_batch1?: {
       device: string;
       batch_size: number;
+      process_rss_mb?: number | null;
       parameters: Record<string, { total: number; trainable: number }>;
       latency_ms: Record<string, { mean_ms: number; median_ms: number; p95_ms: number }>;
+      memory_mb?: Record<
+        string,
+        {
+          process_rss_mb: number | null;
+          cpu_tracemalloc_peak_mb: number;
+          cuda_baseline_allocated_mb: number | null;
+          cuda_peak_allocated_mb: number | null;
+          cuda_peak_reserved_mb: number | null;
+        }
+      >;
     };
   } | null;
 }
@@ -424,4 +585,23 @@ export interface ReviewQueueResponse {
   total: number;
   items: ReviewQueueItem[];
   message: string | null;
+}
+
+export interface ChatStatusResponse {
+  ollama: {
+    reachable: boolean;
+    base_url: string;
+    models: string[];
+    error: string | null;
+  };
+  default_model: string;
+  fallback_mode: string;
+}
+
+export interface ChatAssistantResponse {
+  source: string;
+  ollama_reachable: boolean;
+  model: string | null;
+  reply: string;
+  notice: string;
 }

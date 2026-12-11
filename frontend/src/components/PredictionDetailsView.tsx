@@ -9,12 +9,15 @@ import {
   SlidersHorizontal,
   Thermometer,
 } from "lucide-react";
-import type { FaithfulnessCurveData, PredictionResponse, RSLCurvePoint } from "../types/api";
+import { evaluateLocalizationBoxes } from "../services/api";
+import type { FaithfulnessCurveData, LocalizationEvalResponse, PredictionResponse, RSLCurvePoint } from "../types/api";
 import { downloadPredictionPdf } from "../utils/pdfReport";
 
 interface PredictionDetailsViewProps {
   result: PredictionResponse;
   createdAtIso?: string;
+  sourceFile?: File | null;
+  foodCategory?: string;
 }
 
 export function RslCurveChart({
@@ -123,10 +126,34 @@ function FaithfulnessCurveChart({ data }: { data: FaithfulnessCurveData }) {
   );
 }
 
-export function PredictionDetailsView({ result, createdAtIso }: PredictionDetailsViewProps) {
+export function PredictionDetailsView({
+  result,
+  createdAtIso,
+  sourceFile = null,
+  foodCategory = "generic",
+}: PredictionDetailsViewProps) {
   const [compareTarget, setCompareTarget] = useState<string>("ensemble");
   const [compareMode, setCompareMode] = useState<"overlay" | "raw">("overlay");
   const [splitPct, setSplitPct] = useState<number>(50);
+  const [boxCoords, setBoxCoords] = useState<[number, number, number, number]>([0.2, 0.2, 0.8, 0.8]);
+  const [locThreshold, setLocThreshold] = useState<number>(0.5);
+  const [locLoading, setLocLoading] = useState<boolean>(false);
+  const [locError, setLocError] = useState<string | null>(null);
+  const [locResult, setLocResult] = useState<LocalizationEvalResponse | null>(null);
+
+  const handleEvaluateLocalization = async () => {
+    if (!sourceFile) return;
+    setLocLoading(true);
+    setLocError(null);
+    try {
+      const res = await evaluateLocalizationBoxes(sourceFile, [boxCoords], locThreshold, foodCategory, false);
+      setLocResult(res);
+    } catch (err) {
+      setLocError(err instanceof Error ? err.message : "Failed to compute localization metrics.");
+    } finally {
+      setLocLoading(false);
+    }
+  };
 
   const normUncPct =
     result.normalized_uncertainty !== undefined
@@ -276,6 +303,36 @@ export function PredictionDetailsView({ result, createdAtIso }: PredictionDetail
             </div>
           ))}
         </div>
+
+        {result.mc_dropout && (
+          <div
+            style={{
+              marginTop: "1rem",
+              padding: "0.85rem",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border)",
+              borderRadius: 9,
+            }}
+          >
+            <div style={{ fontSize: "0.83rem", fontWeight: 700, marginBottom: "0.5rem" }}>
+              Monte Carlo Dropout Decomposition (T = {result.mc_dropout.mc_samples} stochastic passes)
+            </div>
+            <div className="kpi-grid">
+              <div className="kpi-box">
+                <div className="kpi-label">Epistemic Mutual Info</div>
+                <div className="kpi-value">{result.mc_dropout.epistemic_mutual_information_bits.toFixed(4)} b</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Aleatoric Entropy</div>
+                <div className="kpi-value">{result.mc_dropout.aleatoric_expected_entropy_bits.toFixed(4)} b</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Mean Class Prob Std</div>
+                <div className="kpi-value">{(result.mc_dropout.mean_prob_std * 100).toFixed(2)}%</div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Equal-Weight vs Dynamic Fusion & Per-Backbone Table */}
@@ -383,7 +440,7 @@ export function PredictionDetailsView({ result, createdAtIso }: PredictionDetail
             <div className="kpi-box">
               <div className="kpi-label">Calculation Basis</div>
               <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginTop: 4 }}>
-                Stage {result.predicted_stage} base ={" "}
+                Stage {result.predicted_stage} ({result.rsl_assumptions?.food_category ?? "generic"}) base ={" "}
                 <strong>{result.rsl_assumptions?.rsl_base_stage_hours ?? "—"}h</strong> · Q<sub>10</sub> ={" "}
                 <strong>{result.rsl_assumptions?.q10 ?? 2.1}</strong> · T<sub>ref</sub> ={" "}
                 <strong>{result.rsl_assumptions?.t_ref_celsius ?? 4.0}°C</strong>
@@ -595,6 +652,88 @@ export function PredictionDetailsView({ result, createdAtIso }: PredictionDetail
                   Red: Deletion curve (sharper drop when removing top-attributed pixels = better faithfulness). Green: Insertion curve.
                 </div>
                 <FaithfulnessCurveChart data={result.faithfulness_metrics} />
+              </div>
+            )}
+
+            {sourceFile && (
+              <div style={{ marginTop: "1rem", paddingTop: "0.9rem", borderTop: "1px solid var(--border)" }}>
+                <div style={{ fontWeight: 700, fontSize: "0.86rem", marginBottom: "0.45rem" }}>
+                  Manual Defect Bounding Box Localization Benchmark (IoU / Dice vs. Grad-CAM++)
+                </div>
+                <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginBottom: "0.6rem" }}>
+                  Enter a normalized ground-truth defect bounding box [x1, y1, x2, y2] (0.0–1.0) to measure Grad-CAM++ attribution overlap without treating attribution maps as true defect segmentation.
+                </div>
+                <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap", alignItems: "center" }}>
+                  {(["x1", "y1", "x2", "y2"] as const).map((coord, cIdx) => (
+                    <label key={coord} style={{ fontSize: "0.78rem", fontWeight: 600 }}>
+                      {coord}{" "}
+                      <input
+                        type="number"
+                        className="field-input"
+                        step={0.05}
+                        min={0}
+                        max={1}
+                        aria-label={`Defect box ${coord}`}
+                        value={boxCoords[cIdx]}
+                        onChange={(e) => {
+                          const next = [...boxCoords] as [number, number, number, number];
+                          next[cIdx] = Number(e.target.value);
+                          setBoxCoords(next);
+                        }}
+                        style={{ width: 68 }}
+                      />
+                    </label>
+                  ))}
+                  <label style={{ fontSize: "0.78rem", fontWeight: 600 }}>
+                    Thresh{" "}
+                    <input
+                      type="number"
+                      className="field-input"
+                      step={0.05}
+                      min={0.1}
+                      max={0.9}
+                      aria-label="Heatmap threshold"
+                      value={locThreshold}
+                      onChange={(e) => setLocThreshold(Number(e.target.value))}
+                      style={{ width: 64 }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    disabled={locLoading}
+                    onClick={() => void handleEvaluateLocalization()}
+                  >
+                    {locLoading ? "Computing..." : "Compute IoU & Dice"}
+                  </button>
+                </div>
+                {locError && (
+                  <div className="banner danger" style={{ marginTop: "0.6rem", marginBottom: 0 }}>
+                    <span>{locError}</span>
+                  </div>
+                )}
+                {locResult && (
+                  <div style={{ marginTop: "0.75rem" }}>
+                    <div className="kpi-grid-4">
+                      <div className="kpi-box">
+                        <div className="kpi-label">Ensemble IoU (@{locResult.threshold})</div>
+                        <div className="kpi-value">{locResult.ensemble_localization.iou.toFixed(3)}</div>
+                      </div>
+                      <div className="kpi-box">
+                        <div className="kpi-label">Ensemble Dice</div>
+                        <div className="kpi-value">{locResult.ensemble_localization.dice.toFixed(3)}</div>
+                      </div>
+                      <div className="kpi-box">
+                        <div className="kpi-label">Pointing Game</div>
+                        <div className="kpi-value">{locResult.ensemble_localization.pointing_game_hit ? "HIT" : "MISS"}</div>
+                      </div>
+                      <div className="kpi-box">
+                        <div className="kpi-label">Energy In Box</div>
+                        <div className="kpi-value">{(locResult.ensemble_localization.energy_inside_mask_ratio * 100).toFixed(1)}%</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

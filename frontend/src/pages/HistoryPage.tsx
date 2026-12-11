@@ -13,6 +13,61 @@ interface HistoryPageProps {
   onHistoryChanged: () => void;
 }
 
+export function downloadHistoryCsv(entries: PredictionHistoryEntry[]): void {
+  const headers = [
+    "id",
+    "created_at_iso",
+    "filename",
+    "predicted_stage",
+    "predicted_label",
+    "equal_weight_stage",
+    "confidence_pct",
+    "fused_entropy_bits",
+    "normalized_uncertainty_pct",
+    "review_required",
+    "food_category",
+    "t_amb_celsius",
+    "rsl_hours",
+    "rsl_days",
+  ];
+  const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const lines = [headers.join(",")];
+  for (const item of entries) {
+    const p = item.prediction;
+    const days =
+      p.rsl_days !== undefined && p.rsl_days !== null
+        ? p.rsl_days
+        : p.rsl_hours !== null
+          ? p.rsl_hours / 24.0
+          : null;
+    lines.push(
+      [
+        esc(item.id),
+        esc(item.createdAtIso),
+        esc(p.filename),
+        esc(p.predicted_stage),
+        esc(p.predicted_label),
+        esc(p.equal_weight_prediction?.predicted_stage ?? ""),
+        esc((p.top_confidence * 100).toFixed(2)),
+        esc(p.fused_entropy_bits.toFixed(4)),
+        esc(((p.normalized_uncertainty ?? p.fused_entropy_bits / 2.0) * 100).toFixed(2)),
+        esc(p.review_required),
+        esc(p.rsl_assumptions?.food_category ?? "generic"),
+        esc(p.t_amb_celsius !== null ? p.t_amb_celsius.toFixed(1) : ""),
+        esc(p.rsl_hours !== null ? p.rsl_hours.toFixed(2) : ""),
+        esc(days !== null ? days.toFixed(2) : ""),
+      ].join(","),
+    );
+  }
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `spoilsense_history_${Date.now()}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export function HistoryPage({ onHistoryChanged }: HistoryPageProps) {
   const [entries, setEntries] = useState<PredictionHistoryEntry[]>(() => loadPredictionHistory());
   const [stageFilter, setStageFilter] = useState<string>("all");
@@ -103,7 +158,15 @@ export function HistoryPage({ onHistoryChanged }: HistoryPageProps) {
           </div>
 
           {entries.length > 0 && (
-            <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+            <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => downloadHistoryCsv(filtered)}
+              >
+                <Download size={13} />
+                Export History CSV
+              </button>
               {confirmClear ? (
                 <>
                   <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--danger-text)" }}>

@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { Activity, BarChart3, Cpu, FileCheck2, Flame, GitCompare, Layers, ShieldCheck } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Activity, BarChart3, Cpu, FileCheck2, Flame, GitCompare, Globe, Layers, ShieldCheck } from "lucide-react";
+import { fetchExternalEvaluation } from "../services/api";
 import type { EvaluationResponse, HealthResponse, SystemEvalMetrics } from "../types/api";
 
 interface EvaluationPageProps {
@@ -13,6 +14,7 @@ const CHART_COLORS = {
   macro_precision: "#2563eb",
   macro_recall: "#d97706",
   macro_f1: "#7c3aed",
+  weighted_f1: "#0891b2",
 };
 
 function ModelComparisonBarChart({ systems }: { systems: Record<string, SystemEvalMetrics> }) {
@@ -30,6 +32,7 @@ function ModelComparisonBarChart({ systems }: { systems: Record<string, SystemEv
     "macro_precision",
     "macro_recall",
     "macro_f1",
+    "weighted_f1",
   ];
   const barW = Math.min(18, (groupW - 16) / metricsKeys.length);
 
@@ -151,6 +154,15 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
   const report = evalData?.available ? evalData.report : null;
   const systemKeys = report ? Object.keys(report.systems) : [];
   const [selectedCmSystem, setSelectedCmSystem] = useState<string>("calibrated_dynamic_ensemble");
+  const [extEval, setExtEval] = useState<EvaluationResponse | null>(null);
+
+  useEffect(() => {
+    fetchExternalEvaluation()
+      .then((res) => setExtEval(res))
+      .catch(() => {
+        // Optional external report
+      });
+  }, []);
 
   const activeCmKey = report && report.systems[selectedCmSystem] ? selectedCmSystem : systemKeys[0];
   const activeCm = report && activeCmKey ? report.systems[activeCmKey].confusion_matrix : null;
@@ -246,6 +258,7 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
                     <th>Macro P</th>
                     <th>Macro R</th>
                     <th>Macro F1</th>
+                    <th>Weighted F1</th>
                     <th>ROC-AUC (OvR)</th>
                     <th>ECE ↓</th>
                     <th>Brier ↓</th>
@@ -262,6 +275,7 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
                       <td className="mono">{(m.macro_precision * 100).toFixed(2)}%</td>
                       <td className="mono">{(m.macro_recall * 100).toFixed(2)}%</td>
                       <td className="mono">{(m.macro_f1 * 100).toFixed(2)}%</td>
+                      <td className="mono">{(m.weighted_f1 * 100).toFixed(2)}%</td>
                       <td className="mono">
                         {m.roc_auc_macro_ovr !== null ? m.roc_auc_macro_ovr.toFixed(4) : "N/A"}
                       </td>
@@ -383,6 +397,34 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
                   </div>
                 </div>
               )}
+              {report.uncertainty_diagnostics.equal_vs_dynamic_comparison?.mcnemar_equal_vs_dynamic && (
+                <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginTop: "0.7rem" }}>
+                  <strong>McNemar Paired Test:</strong> exact{" "}
+                  <span className="mono">
+                    p = {report.uncertainty_diagnostics.equal_vs_dynamic_comparison.mcnemar_equal_vs_dynamic.exact_p_value.toFixed(4)}
+                  </span>{" "}
+                  ({report.uncertainty_diagnostics.equal_vs_dynamic_comparison.mcnemar_equal_vs_dynamic.discordant_pairs} discordant pairs)
+                </div>
+              )}
+              <div style={{ marginTop: "0.8rem" }}>
+                <div style={{ fontSize: "0.82rem", fontWeight: 700, marginBottom: "0.4rem" }}>
+                  Per-Backbone Mean Dynamic Contribution &amp; Predictive Entropy
+                </div>
+                {Object.entries(report.uncertainty_diagnostics.mean_dynamic_weight_per_model).map(([name, w]) => (
+                  <div key={name} className="bar-row">
+                    <div className="bar-header">
+                      <span className="mono">{name}</span>
+                      <span className="mono">
+                        W = {(w * 100).toFixed(1)}% · H ={" "}
+                        {(report.uncertainty_diagnostics.mean_entropy_per_model[name] ?? 0).toFixed(3)} b
+                      </span>
+                    </div>
+                    <div className="bar-track">
+                      <div className="bar-fill" style={{ width: `${Math.min(100, w * 100)}%` }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
             </section>
           </div>
 
@@ -438,15 +480,120 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
               <section className="card">
                 <h3 className="card-title">
                   <Cpu size={17} />
-                  Batch=1 Inference Latency Chart (CUDA vs CPU ms)
+                  Batch=1 Inference Latency &amp; Memory Benchmarks (ms &amp; MB)
                 </h3>
                 <LatencyBarChart
                   gpuLatency={report.benchmarks_batch1?.latency_ms}
                   cpuLatency={report.benchmarks_batch1_cpu?.latency_ms}
                 />
+                {(report.benchmarks_batch1?.memory_mb || report.benchmarks_batch1_cpu?.memory_mb) && (
+                  <div className="table-wrap" style={{ marginTop: "0.9rem" }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Pipeline Stage</th>
+                          <th>CUDA Peak Alloc (MB)</th>
+                          <th>CUDA Peak Reserved (MB)</th>
+                          <th>CPU Traced Peak (MB)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(report.benchmarks_batch1?.memory_mb ?? report.benchmarks_batch1_cpu?.memory_mb ?? {}).map(([k, mem]) => (
+                          <tr key={k}>
+                            <td className="mono" style={{ fontWeight: 600 }}>{k}</td>
+                            <td className="mono">
+                              {mem.cuda_peak_allocated_mb !== null ? mem.cuda_peak_allocated_mb.toFixed(1) : "—"}
+                            </td>
+                            <td className="mono">
+                              {mem.cuda_peak_reserved_mb !== null ? mem.cuda_peak_reserved_mb.toFixed(1) : "—"}
+                            </td>
+                            <td className="mono">
+                              {(report.benchmarks_batch1_cpu?.memory_mb?.[k]?.cpu_tracemalloc_peak_mb ?? mem.cpu_tracemalloc_peak_mb).toFixed(2)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </section>
             )}
           </div>
+
+          {/* Monte Carlo Dropout & Per-Category / Cluster Breakdown */}
+          {(report.mc_dropout_analysis || report.per_category || report.per_visual_cluster) && (
+            <div className="grid-2">
+              {report.mc_dropout_analysis && (
+                <section className="card">
+                  <h2 className="card-title">
+                    <ShieldCheck size={18} />
+                    Monte Carlo Dropout Epistemic Diagnostics (T = {report.mc_dropout_analysis.mc_samples})
+                  </h2>
+                  <div className="kpi-grid-4">
+                    <div className="kpi-box">
+                      <div className="kpi-label">MC Accuracy</div>
+                      <div className="kpi-value">{(report.mc_dropout_analysis.accuracy * 100).toFixed(2)}%</div>
+                    </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">MC ECE ↓</div>
+                      <div className="kpi-value">{report.mc_dropout_analysis.calibration.ece.toFixed(4)}</div>
+                    </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">Mean Epistemic MI</div>
+                      <div className="kpi-value">{report.mc_dropout_analysis.mean_mutual_information_bits.toFixed(4)} b</div>
+                    </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">MI Correct vs Wrong</div>
+                      <div className="kpi-value" style={{ fontSize: "0.95rem" }}>
+                        {report.mc_dropout_analysis.mean_mi_correct !== null
+                          ? `${report.mc_dropout_analysis.mean_mi_correct.toFixed(4)} / ${report.mc_dropout_analysis.mean_mi_incorrect?.toFixed(4) ?? "—"}`
+                          : "—"}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {(report.per_category || report.per_visual_cluster) && (
+                <section className="card">
+                  <h2 className="card-title">
+                    <Layers size={18} />
+                    Per-Category &amp; Per-Visual-Cluster Performance
+                  </h2>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Group / Category</th>
+                          <th>Count</th>
+                          <th>Accuracy</th>
+                          <th>Macro F1</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(report.per_category ?? {}).map(([cat, stats]) => (
+                          <tr key={`cat-${cat}`}>
+                            <td className="mono" style={{ fontWeight: 700 }}>Category: {cat}</td>
+                            <td className="mono">{stats.count}</td>
+                            <td className="mono">{(stats.accuracy * 100).toFixed(2)}%</td>
+                            <td className="mono">{(stats.macro_f1 * 100).toFixed(2)}%</td>
+                          </tr>
+                        ))}
+                        {Object.entries(report.per_visual_cluster ?? {}).map(([cl, stats]) => (
+                          <tr key={`cl-${cl}`}>
+                            <td className="mono">{cl}</td>
+                            <td className="mono">{stats.count}</td>
+                            <td className="mono">{(stats.accuracy * 100).toFixed(2)}%</td>
+                            <td className="mono">{(stats.macro_f1 * 100).toFixed(2)}%</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
 
           {/* Grad-CAM++ Faithfulness Results */}
           {report.gradcam_verification && (
@@ -540,17 +687,69 @@ export function EvaluationPage({ health, evalData, evalError }: EvaluationPagePr
               </div>
               {report.ood_uncertainty && (
                 <div className="banner info" style={{ marginTop: "0.9rem", marginBottom: 0 }}>
-                  <span>
+                  <div>
                     <strong>Synthetic OOD Probes ({report.ood_uncertainty.num_ood_probes}):</strong>{" "}
                     Mean entropy = {report.ood_uncertainty.mean_fused_entropy_bits.toFixed(3)} bits ·
                     Mean top confidence = {(report.ood_uncertainty.mean_top_confidence * 100).toFixed(1)}% ·
                     Flagged for manual review ={" "}
                     {(report.ood_uncertainty.manual_review_rejection_rate * 100).toFixed(1)}%
-                  </span>
+                    {report.ood_uncertainty.ood_separation && (
+                      <div style={{ marginTop: 4, fontSize: "0.8rem" }}>
+                        <strong>ID vs. OOD Separation AUROC:</strong>{" "}
+                        Entropy = {report.ood_uncertainty.ood_separation.auroc_fused_entropy.toFixed(4)} (FPR@95TPR ={" "}
+                        {(report.ood_uncertainty.ood_separation.fpr95_fused_entropy * 100).toFixed(1)}%) · Free Energy ={" "}
+                        {report.ood_uncertainty.ood_separation.auroc_free_energy.toFixed(4)}
+                        {report.ood_uncertainty.ood_separation.auroc_mc_mutual_information !== undefined &&
+                          ` · MC Epistemic MI = ${report.ood_uncertainty.ood_separation.auroc_mc_mutual_information.toFixed(4)}`}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </section>
           )}
+
+          {/* External Dataset Validation Status */}
+          <section className="card">
+            <h2 className="card-title">
+              <Globe size={18} />
+              Independent External Dataset Evaluation Status
+            </h2>
+            {extEval?.available && extEval.report ? (
+              <div className="kpi-grid-4">
+                <div className="kpi-box">
+                  <div className="kpi-label">External Dataset</div>
+                  <div className="kpi-value" style={{ fontSize: "0.95rem" }}>
+                    {String(extEval.report.external_provenance?.dataset_name ?? "Custom External")}
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Dyn Ensemble Acc</div>
+                  <div className="kpi-value">
+                    {(extEval.report.systems.dynamic_entropy_ensemble.accuracy * 100).toFixed(2)}%
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Dyn Macro F1</div>
+                  <div className="kpi-value">
+                    {(extEval.report.systems.dynamic_entropy_ensemble.macro_f1 * 100).toFixed(2)}%
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">Zero-Leakage Screened</div>
+                  <div className="kpi-value">
+                    {extEval.report.cross_dataset_leakage_audit?.zero_leakage_verified ? "YES" : "N/A"}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div style={{ fontSize: "0.86rem", color: "var(--text-muted)" }}>
+                No external dataset evaluation artifact generated yet. Run{" "}
+                <code>.\.venv\Scripts\python.exe scripts\evaluate_external.py --input-dir path\to\external_images</code>{" "}
+                for isolated cross-dataset benchmarking without contaminating training splits.
+              </div>
+            )}
+          </section>
         </>
       )}
     </div>

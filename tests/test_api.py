@@ -15,7 +15,14 @@ from fastapi import HTTPException
 from PIL import Image
 from starlette.datastructures import Headers, UploadFile
 
-from food_spoilage.api.server import ManualReviewRequest, RSLSimulateRequest, create_app
+from food_spoilage.api.server import (
+    ChatAssistantRequest,
+    DefectAnnotationRequest,
+    ManualReviewRequest,
+    RSLSimulateRequest,
+    StorageObservationRequest,
+    create_app,
+)
 from food_spoilage.config import AppConfig
 from food_spoilage.constants import STAGE_NAMES
 from food_spoilage.datasets.ingestion import build_manifest_from_directory
@@ -49,10 +56,19 @@ def _route_map(app: Any) -> dict[str, Callable[..., Any]]:
     }
 
 
+def _endpoint_for(app: Any, path: str, method: str = "GET") -> Callable[..., Any]:
+    return next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", "") == path and method.upper() in getattr(route, "methods", set())
+    )
+
+
 def test_api_blocks_predict_without_checkpoints_and_hides_paths(tmp_path: Path) -> None:
     cfg = AppConfig()
     cfg.project.device = "cpu"
     cfg.project.output_dir = str(tmp_path / "outputs")
+    cfg.data.splits_path = str(tmp_path / "manifests" / "splits.csv")
     app = create_app(cfg=cfg, allow_untrained_demo=False)
     routes = _route_map(app)
 
@@ -61,12 +77,20 @@ def test_api_blocks_predict_without_checkpoints_and_hides_paths(tmp_path: Path) 
         "/api/predict",
         "/api/predict/batch",
         "/api/rsl/simulate",
+        "/api/rsl/profiles",
+        "/api/rsl/observations",
+        "/api/rsl/train-regressor",
         "/api/evaluation",
+        "/api/evaluation/external",
         "/api/dataset-stats",
         "/api/review-queue",
         "/api/review-queue/image/{image_id}",
         "/api/review-queue/review",
         "/api/review-queue/export",
+        "/api/localization/annotations",
+        "/api/localization/evaluate",
+        "/api/chat/status",
+        "/api/chat",
     }
 
     health = routes["/api/health"]()
@@ -92,16 +116,20 @@ def test_api_validation_optional_temp_and_untrained_demo(tmp_path: Path) -> None
     cfg = AppConfig()
     cfg.project.device = "cpu"
     cfg.project.output_dir = str(tmp_path / "outputs")
+    cfg.data.splits_path = str(tmp_path / "manifests" / "splits.csv")
     app = create_app(cfg=cfg, allow_untrained_demo=True)
     routes = _route_map(app)
 
-    # Pure visual classification without manual temperature (t_amb=None)
+    # Pure visual classification without manual temperature (t_amb=None), with MC Dropout T=3
     no_temp = routes["/api/predict"](
         file=_png_upload(filename="C:\\Users\\fake\\secret\\apple.png"),
         t_amb=None,
         explain=True,
         faithfulness=True,
+        mc_samples=3,
     )
+    assert no_temp["mc_dropout"]["mc_samples"] == 3
+    assert no_temp["mc_dropout"]["epistemic_mutual_information_bits"] >= 0.0
     assert no_temp["filename"] == "apple.png"  # stripped client directory components
     assert no_temp["rsl_hours"] is None
     assert no_temp["t_amb_celsius"] is None
@@ -165,18 +193,27 @@ def test_api_validation_optional_temp_and_untrained_demo(tmp_path: Path) -> None
         routes["/api/predict"](file=empty_up, t_amb=None, explain=False)
     assert empty_exc.value.status_code == 400
 
-    # RSL simulation endpoint
+    # RSL simulation endpoint with food-specific profile
     sim = routes["/api/rsl/simulate"](
-        RSLSimulateRequest(fused_probs=[1.0, 0.0, 0.0, 0.0], t_amb_celsius=14.0)
+        RSLSimulateRequest(fused_probs=[1.0, 0.0, 0.0, 0.0], t_amb_celsius=14.0, food_category="generic")
     )
     assert math.isclose(sim["rsl_hours"], 80.0, rel_tol=1e-5)
     assert sim["validation_status"] == "heuristic_unvalidated"
+
+    profiles = routes["/api/rsl/profiles"]()
+    assert "strawberry" in profiles["profiles"]
+    sim_straw = routes["/api/rsl/simulate"](
+        RSLSimulateRequest(fused_probs=[1.0, 0.0, 0.0, 0.0], t_amb_celsius=4.0, food_category="strawberry")
+    )
+    assert math.isclose(sim_straw["rsl_hours"], 72.0, rel_tol=1e-5)
+    assert sim_straw["assumptions"]["food_category"] == "strawberry"
 
 
 def test_api_loads_checkpoints_and_calibration_and_evaluation(tmp_path: Path) -> None:
     cfg = AppConfig()
     cfg.project.device = "cpu"
     cfg.project.output_dir = str(tmp_path / "outputs")
+    cfg.data.splits_path = str(tmp_path / "manifests" / "splits.csv")
 
     ckpt_map: dict[str, Path] = {}
     for name in cfg.models.backbones:
@@ -315,3 +352,61 @@ def test_api_batch_predict_dataset_stats_and_review_queue(tmp_path: Path) -> Non
     assert b"api_tester" in exported_csv.body
     img_resp = routes["/api/review-queue/image/{image_id}"](target_item["image_id"])
     assert Path(img_resp.path).is_file()
+
+    # Localization annotation & IoU/Dice evaluation endpoints
+    loc_eval = routes["/api/localization/evaluate"](
+        file=_png_upload(size=(224, 224)),
+        boxes_json="[[0.2, 0.2, 0.8, 0.8]]",
+        normalized=True,
+        threshold=0.5,
+        sample_id="loc_test_01",
+        food_category="tomato",
+        save_annotation=True,
+    )
+    assert 0.0 <= loc_eval["ensemble_localization"]["iou"] <= 1.0
+    assert loc_eval["saved_annotation"] is True
+
+    get_anns = _endpoint_for(app, "/api/localization/annotations", "GET")
+    post_anns = _endpoint_for(app, "/api/localization/annotations", "POST")
+    assert get_anns()["count"] == 1
+    ann_post = post_anns(DefectAnnotationRequest(sample_id="loc_direct", boxes=[[0.1, 0.1, 0.5, 0.5]]))
+    assert ann_post["status"] == "ok"
+    assert get_anns()["count"] == 2
+
+    # Storage observation logging + gated regressor endpoint
+    post_obs = _endpoint_for(app, "/api/rsl/observations", "POST")
+    get_obs = _endpoint_for(app, "/api/rsl/observations", "GET")
+    obs_res = post_obs(
+        StorageObservationRequest(
+            specimen_id="tomato_batch_01",
+            food_category="tomato",
+            predicted_stage=0,
+            p_spoil=0.02,
+            storage_temp_celsius=10.0,
+            observed_remaining_hours=150.0,
+            endpoint_definition="visible softening",
+        )
+    )
+    assert obs_res["status"] == "ok"
+    assert get_obs()["summary"]["total_records"] == 1
+    reg_gate = routes["/api/rsl/train-regressor"]()
+    assert reg_gate["trained"] is False
+    assert reg_gate["validation_status"] == "insufficient_ground_truth_data"
+
+    # Grounded Ollama / offline fallback chatbot endpoints
+    chat_stat = routes["/api/chat/status"]()
+    assert "ollama" in chat_stat and "default_model" in chat_stat
+
+    chat_res = routes["/api/chat"](
+        ChatAssistantRequest(
+            question="Explain confidence vs uncertainty for this prediction",
+            prediction_payload=pred_dark,
+            use_ollama=False,
+        )
+    )
+    assert chat_res["source"] == "deterministic_grounded_fallback"
+    assert str(pred_dark["predicted_label"]) in chat_res["reply"]
+
+    with pytest.raises(HTTPException) as bad_chat:
+        routes["/api/chat"](ChatAssistantRequest(question="   ", use_ollama=False))
+    assert bad_chat.value.status_code == 422

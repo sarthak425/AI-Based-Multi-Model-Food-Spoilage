@@ -17,6 +17,7 @@ from food_spoilage.ensemble.calibration import (
     classify_review_decision,
 )
 from food_spoilage.ensemble.fusion import UncertaintyAwareEnsemble
+from food_spoilage.ensemble.mc_dropout import mc_dropout_predict_ensemble
 from food_spoilage.exceptions import InvalidInputError
 from food_spoilage.explainability.faithfulness import compute_ensemble_deletion_insertion
 from food_spoilage.explainability.gradcam_pp import (
@@ -30,6 +31,7 @@ from food_spoilage.shelf_life.rsl import (
     RSL_HEURISTIC_DISCLOSURE,
     build_rsl_assumptions,
     estimate_rsl_batch,
+    resolve_food_rsl_profile,
 )
 from food_spoilage.utils.device import resolve_device
 from food_spoilage.utils.logging import get_logger
@@ -79,6 +81,7 @@ class SamplePrediction:
     ensemble_disagreement: bool = False
     equal_vs_dynamic_agree: bool = True
     model_outputs: list[dict[str, Any]] = field(default_factory=list)
+    mc_dropout: dict[str, Any] | None = None
     faithfulness_metrics: dict[str, Any] | None = None
     gradcam_status: str = "skipped"
     gradcam_heatmaps: dict[str, np.ndarray] = field(default_factory=dict)
@@ -140,6 +143,7 @@ class SamplePrediction:
             "gradcam_status": self.gradcam_status,
             "heatmap_legend": dict(HEATMAP_LEGEND_INFO),
             "faithfulness_metrics": self.faithfulness_metrics,
+            "mc_dropout": self.mc_dropout,
             "safety_disclaimer": self.safety_disclaimer,
         }
 
@@ -248,6 +252,8 @@ class FoodSpoilagePredictor:
         bgr_ndarray: bool = False,
         compute_faithfulness: bool = False,
         faithfulness_steps: int = 6,
+        mc_samples: int = 0,
+        food_category: str | None = None,
     ) -> tuple[list[SamplePrediction], list[np.ndarray]]:
         """Run full multi-model inference on a batch of images.
 
@@ -280,6 +286,16 @@ class FoodSpoilagePredictor:
         )
         normalized_uncerts = compute_normalized_entropy(ens_pred.fused_probs)
 
+        mc_res = None
+        if mc_samples >= 2:
+            mc_res = mc_dropout_predict_ensemble(
+                self.models,
+                tensor,
+                mc_samples=mc_samples,
+                eps=self.cfg.ensemble.eps,
+                temperatures=self.temperatures if self.calibrated else None,
+            )
+
         # Optional manual temperature for RSL
         resolved_t = (
             t_amb_celsius
@@ -291,6 +307,19 @@ class FoodSpoilagePredictor:
         rsl_temp_factors: list[float | None]
         warnings_list: list[list[str]]
         temp_list: list[float | None]
+
+        resolved_profile = resolve_food_rsl_profile(food_category)
+        use_custom_cat = resolved_profile["category"] != "generic"
+        eff_rsl_base = (
+            resolved_profile["rsl_base_hours"] if use_custom_cat else self.cfg.shelf_life.rsl_base_hours
+        )
+        eff_q10 = float(resolved_profile["q10"]) if use_custom_cat else self.cfg.shelf_life.q10
+        eff_t_ref = float(resolved_profile["t_ref_celsius"]) if use_custom_cat else self.cfg.shelf_life.t_ref_celsius
+        eff_rsl_status = (
+            str(resolved_profile["source_status"])
+            if (use_custom_cat and self.cfg.shelf_life.validation_status == "heuristic_unvalidated")
+            else self.cfg.shelf_life.validation_status
+        )
 
         p_spoil = (ens_pred.fused_probs[:, 2] + ens_pred.fused_probs[:, 3]).clamp(0.0, 1.0)
         if resolved_t is None:
@@ -316,9 +345,9 @@ class FoodSpoilagePredictor:
                 fused_probs=ens_pred.fused_probs,
                 predicted_stages=ens_pred.predicted_stages,
                 t_amb_celsius=temp_tensor,
-                rsl_base_hours=self.cfg.shelf_life.rsl_base_hours,
-                q10=self.cfg.shelf_life.q10,
-                t_ref_celsius=self.cfg.shelf_life.t_ref_celsius,
+                rsl_base_hours=eff_rsl_base,
+                q10=eff_q10,
+                t_ref_celsius=eff_t_ref,
                 biological_warning_min_c=self.cfg.shelf_life.biological_warning_min_c,
                 biological_warning_max_c=self.cfg.shelf_life.biological_warning_max_c,
             )
@@ -449,20 +478,22 @@ class FoodSpoilagePredictor:
                 rsl_assumptions=(
                     build_rsl_assumptions(
                         predicted_stage=stage_idx,
-                        rsl_base_stage_hours=float(self.cfg.shelf_life.rsl_base_hours[stage_idx]),
+                        rsl_base_stage_hours=float(eff_rsl_base[stage_idx]),
                         p_spoil=float(p_spoil[idx].item()),
                         t_amb_celsius=float(temp_list[idx]),
                         temperature_factor=float(rsl_temp_factors[idx] or 1.0),
                         rsl_hours=float(rsl_hours_list[idx] or 0.0),
-                        rsl_base_hours=self.cfg.shelf_life.rsl_base_hours,
-                        q10=self.cfg.shelf_life.q10,
-                        t_ref_celsius=self.cfg.shelf_life.t_ref_celsius,
-                        validation_status=self.cfg.shelf_life.validation_status,
+                        rsl_base_hours=eff_rsl_base,
+                        q10=eff_q10,
+                        t_ref_celsius=eff_t_ref,
+                        validation_status=eff_rsl_status,
+                        food_category=str(resolved_profile["category"]),
+                        profile_note=str(resolved_profile["reference_note"]),
                     )
                     if rsl_hours_list[idx] is not None and temp_list[idx] is not None
                     else None
                 ),
-                rsl_validation_status=self.cfg.shelf_life.validation_status,
+                rsl_validation_status=eff_rsl_status,
                 rsl_warnings=warnings_list[idx],
                 gradcam_status=gradcam_status,
                 gradcam_heatmaps=heatmaps,
@@ -471,6 +502,25 @@ class FoodSpoilagePredictor:
                 ensemble_heatmap=ens_hm,
                 ensemble_overlay=ens_ov,
                 ensemble_raw_heatmap_rgb=ens_raw_rgb,
+                mc_dropout=(
+                    {
+                        "mc_samples": int(mc_res.mc_samples),
+                        "predictive_entropy_bits": float(mc_res.fused_predictive_entropy[idx].item()),
+                        "aleatoric_expected_entropy_bits": float(mc_res.fused_expected_entropy[idx].item()),
+                        "epistemic_mutual_information_bits": float(mc_res.fused_mutual_information[idx].item()),
+                        "mean_prob_std": float(mc_res.fused_prob_std[idx].mean().item()),
+                        "per_model_mutual_information_bits": {
+                            m_n: float(mc_res.mutual_information_by_model[m_n][idx].item())
+                            for m_n in mc_res.model_names
+                        },
+                        "mc_fused_probabilities": {
+                            class_names.get(c, f"Stage {c}"): float(mc_res.fused_mean_probs[idx, c].item())
+                            for c in range(4)
+                        },
+                    }
+                    if mc_res is not None
+                    else None
+                ),
                 faithfulness_metrics=faith_res,
             )
             predictions.append(pred_obj)

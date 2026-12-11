@@ -30,6 +30,8 @@ def main() -> None:
     parser.add_argument("--densenet-ckpt", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/predictions"))
     parser.add_argument("--no-explain", action="store_true")
+    parser.add_argument("--mc-samples", type=int, default=0, help="Enable MC Dropout (e.g. 10).")
+    parser.add_argument("--food-category", type=str, default="generic", help="Optional heuristic food category profile.")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -52,6 +54,8 @@ def main() -> None:
         sources=[args.image],
         t_amb_celsius=args.t_amb,
         explain=not args.no_explain,
+        mc_samples=args.mc_samples,
+        food_category=args.food_category,
     )
     pred = preds[0]
 

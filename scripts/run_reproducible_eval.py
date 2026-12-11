@@ -29,14 +29,14 @@ def _render_markdown_summary(report: dict, out_md: Path) -> None:
         "",
         "## Classification & Calibration Comparison (Held-Out Test Split)",
         "",
-        "| System | Accuracy | Macro Precision | Macro Recall | Macro F1 | OvR ROC-AUC | ECE | Brier | NLL |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| System | Accuracy | Macro P | Macro Recall | Macro F1 | Weighted F1 | OvR ROC-AUC | ECE | Brier | NLL |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for name, m in report["systems"].items():
         auc_str = f"{m['roc_auc_macro_ovr']:.4f}" if m["roc_auc_macro_ovr"] is not None else "N/A"
         lines.append(
             f"| `{name}` | {m['accuracy']:.4f} | {m['macro_precision']:.4f} | "
-            f"{m['macro_recall']:.4f} | {m['macro_f1']:.4f} | {auc_str} | "
+            f"{m['macro_recall']:.4f} | {m['macro_f1']:.4f} | {m['weighted_f1']:.4f} | {auc_str} | "
             f"{m['calibration']['ece']:.4f} | {m['calibration']['brier_score']:.4f} | "
             f"{m['calibration']['nll']:.4f} |"
         )
@@ -45,6 +45,34 @@ def _render_markdown_summary(report: dict, out_md: Path) -> None:
         lines.extend(["", "## Fitted Validation Temperatures", ""])
         for name, t in report["calibration_analysis"]["temperatures"].items():
             lines.append(f"- `{name}`: `T = {t:.4f}`")
+
+    mcn = report.get("uncertainty_diagnostics", {}).get("equal_vs_dynamic_comparison", {}).get("mcnemar_equal_vs_dynamic")
+    if mcn:
+        lines.extend([
+            "",
+            "## McNemar Paired Test (Equal-Weight vs Dynamic Entropy)",
+            "",
+            f"- Agreement / Discordant Pairs: `{mcn['both_correct']}` both correct, `{mcn['only_a_correct']}` equal-only, `{mcn['only_b_correct']}` dynamic-only (`p = {mcn['exact_p_value']:.4f}`)",
+        ])
+
+    if "mc_dropout_analysis" in report:
+        mc = report["mc_dropout_analysis"]
+        lines.extend([
+            "",
+            f"## Monte Carlo Dropout Diagnostics (T = {mc['mc_samples']})",
+            "",
+            f"- Accuracy: `{mc['accuracy']:.4f}` | Mean Predictive Entropy: `{mc['mean_predictive_entropy_bits']:.4f} bits` | Epistemic Mutual Information: `{mc['mean_mutual_information_bits']:.4f} bits`",
+        ])
+
+    ood_sep = report.get("ood_uncertainty", {}).get("ood_separation")
+    if ood_sep:
+        lines.extend([
+            "",
+            "## In-Distribution vs OOD Separation",
+            "",
+            f"- AUROC (Fused Entropy): `{ood_sep['auroc_fused_entropy']:.4f}` | AUROC (Free Energy): `{ood_sep['auroc_free_energy']:.4f}`"
+            + (f" | AUROC (MC MI): `{ood_sep['auroc_mc_mutual_information']:.4f}`" if "auroc_mc_mutual_information" in ood_sep else ""),
+        ])
 
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")

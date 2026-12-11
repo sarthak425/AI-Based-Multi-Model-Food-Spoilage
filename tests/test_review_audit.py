@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import torch
 import pandas as pd
 from PIL import Image
 
@@ -129,3 +130,22 @@ def test_class_weighted_trainer_computes_inverse_frequencies(tmp_path: Path) -> 
     trainer.fit(loaders["train"], loaders["val"])
     assert trainer.class_weights_list is not None
     assert len(trainer.class_weights_list) == 4
+
+    # Controlled sqrt_inverse + label_smoothing + weighted sampler variant
+    sqrt_w = compute_balanced_class_weights([0, 0, 0, 0, 1, 2, 3], num_classes=4, mode="sqrt_inverse")
+    assert float(sqrt_w[1]) < float(compute_balanced_class_weights([0, 0, 0, 0, 1, 2, 3], num_classes=4, mode="inverse_frequency")[1])
+    cfg_sqrt = AppConfig()
+    cfg_sqrt.project.device = "cpu"
+    cfg_sqrt.project.output_dir = str(tmp_path / "out_sqrt")
+    cfg_sqrt.models.pretrained = False
+    cfg_sqrt.training.batch_size = 4
+    cfg_sqrt.training.micro_batch_size = 2
+    cfg_sqrt.training.epochs = 1
+    cfg_sqrt.training.t_max = 1
+    cfg_sqrt.training.class_weighting = "sqrt_inverse"
+    cfg_sqrt.training.label_smoothing = 0.05
+    cfg_sqrt.training.use_weighted_sampler = True
+    loaders_s = create_dataloaders(splits_df, cfg_sqrt)
+    assert isinstance(loaders_s["train"].sampler, torch.utils.data.WeightedRandomSampler)
+    m_s = build_backbone("mobilenet_v2", pretrained=False, dropout=0.45, num_classes=4)
+    BackboneTrainer(model=m_s, cfg=cfg_sqrt).fit(loaders_s["train"], loaders_s["val"])
